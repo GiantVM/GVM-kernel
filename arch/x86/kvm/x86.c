@@ -93,7 +93,6 @@
 
 #define MAX_IO_MSRS 256
 #define KVM_MAX_MCE_BANKS 32
-bool xtl_enable_dsm = false;
 
 struct kvm_caps kvm_caps __read_mostly = {
 	.supported_mce_cap = MCG_CTL_P | MCG_SER_P,
@@ -2115,7 +2114,10 @@ int kvm_emulate_wrmsr(struct kvm_vcpu *vcpu)
 	}
 
 	int ret = static_call(kvm_x86_complete_emulated_msr)(vcpu, r);
-	if (vcpu->run->exit_reason == KVM_EXIT_DSM_SEND_IRQ || vcpu->run->exit_reason == KVM_EXIT_DSM_X2_ICR || vcpu->run->exit_reason == KVM_EXIT_DSM_APIC_BASE)
+	if ((vcpu->run->exit_reason == KVM_EXIT_DSM_SEND_IRQ ||
+	     vcpu->run->exit_reason == KVM_EXIT_DSM_X2_ICR ||
+	     vcpu->run->exit_reason == KVM_EXIT_DSM_APIC_BASE) &&
+	    kvm_gvm_active(vcpu->kvm))
 		return 0;
 	return ret;
 }
@@ -2183,7 +2185,6 @@ static int handle_fastpath_set_x2apic_icr_irqoff(struct kvm_vcpu *vcpu, u64 data
 	if (!lapic_in_kernel(vcpu) || !apic_x2apic_mode(vcpu->arch.apic))
 		return 1;
 
-#ifdef CONFIG_KVM_DSM
 	/*
 	 * DSM ICR writes must reach kvm_emulate_wrmsr(), which returns to
 	 * userspace after kvm_lapic_msr_write() requests remote forwarding.
@@ -2192,7 +2193,7 @@ static int handle_fastpath_set_x2apic_icr_irqoff(struct kvm_vcpu *vcpu, u64 data
 	 * to QEMU, leaving remote call-function/wakeup IPIs undelivered.
 	 * Fall back before delivering the IPI or advancing the guest RIP.
 	 */
-	if (vcpu->kvm->arch.dsm_enabled || kvm_gvm_shm_enabled(vcpu->kvm)) {
+	if (kvm_gvm_active(vcpu->kvm)) {
 		/*
 		 * Exception: physical FIXED IPIs whose destinations all run on
 		 * this host need no forwarding, so they may use the upstream
@@ -2207,7 +2208,6 @@ static int handle_fastpath_set_x2apic_icr_irqoff(struct kvm_vcpu *vcpu, u64 data
 		++vcpu->stat.gvm_ipi_local_fast;
 		return kvm_x2apic_icr_write(vcpu->arch.apic, data);
 	}
-#endif
 
 	if (((data & APIC_SHORT_MASK) == APIC_DEST_NOSHORT) &&
 	    ((data & APIC_DEST_MASK) == APIC_DEST_PHYSICAL) &&
@@ -3782,12 +3782,14 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 	case MSR_MTRRdefType:
 		return kvm_mtrr_set_msr(vcpu, msr, data);
 	case MSR_IA32_APICBASE:
-	    vcpu->run->exit_reason = KVM_EXIT_DSM_APIC_BASE;
-		vcpu->run->x2msr_base.id = vcpu->vcpu_id;
-		vcpu->run->x2msr_base.host = msr_info->host_initiated;
-		vcpu->run->x2msr_base.index = msr_info->index;
-		vcpu->run->x2msr_base.data = msr_info->data;
-		return kvm_set_apic_base(vcpu, msr_info);		
+		if (!msr_info->host_initiated && kvm_gvm_active(vcpu->kvm)) {
+			vcpu->run->exit_reason = KVM_EXIT_DSM_APIC_BASE;
+			vcpu->run->x2msr_base.id = vcpu->vcpu_id;
+			vcpu->run->x2msr_base.host = false;
+			vcpu->run->x2msr_base.index = msr_info->index;
+			vcpu->run->x2msr_base.data = msr_info->data;
+		}
+		return kvm_set_apic_base(vcpu, msr_info);
 	case APIC_BASE_MSR ... APIC_BASE_MSR + 0xff:
 		return kvm_x2apic_msr_write(vcpu, msr, data);
 	case MSR_IA32_TSC_DEADLINE:
@@ -4571,9 +4573,6 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 #ifdef CONFIG_X86_SGX_KVM
 	case KVM_CAP_SGX_ATTRIBUTE:
 #endif
-#ifdef CONFIG_KVM_DSM
-	case KVM_CAP_X86_DSM:
-#endif
 	case KVM_CAP_VM_COPY_ENC_CONTEXT_FROM:
 	case KVM_CAP_VM_MOVE_ENC_CONTEXT_FROM:
 	case KVM_CAP_SREGS2:
@@ -4585,6 +4584,17 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_VM_DISABLE_NX_HUGE_PAGES:
 	case KVM_CAP_IRQFD_RESAMPLE:
 		r = 1;
+		break;
+	case KVM_CAP_GVM_TRANSPORTS:
+		r = KVM_GVM_CAP_SHM;
+		if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_TCP))
+			r |= KVM_GVM_CAP_TCP;
+		if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA))
+			r |= KVM_GVM_CAP_RDMA;
+		break;
+	case KVM_CAP_X86_DSM:
+		r = !!(kvm_dsm_network_ops(KVM_DSM_TRANSPORT_TCP) ||
+		       kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA));
 		break;
 	case KVM_CAP_EXIT_HYPERCALL:
 		r = KVM_EXIT_HYPERCALL_VALID_MASK;
@@ -6848,29 +6858,23 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 		struct kvm_pit_config pit_config;
 	} u;
 
-	// if (xtl_enable_dsm == false) {
-	// 	struct kvm_dsm_params params;
-	// 	params.dsm_id = 0;
-	// 	params.cluster_iplist_len = 2;
-	// 	params.cluster_iplist = "127.0.0.1 127.0.0.1";
-	// 	kvm_dsm_init(kvm,&params);
-	// 	xtl_enable_dsm = true;
-	// }
-
-
 	switch (ioctl) {
     case KVM_GVM_TIME_DATA_UPDATE: {
         struct kvm_gvm_time_data p;
         if (copy_from_user(&p, argp, sizeof(p)))
             return -EFAULT;
-        r = kvm_gvm_time_data_update(kvm, &p);
+        r = kvm_gvm_time_ensure(kvm);
+        if (!r)
+            r = kvm_gvm_time_data_update(kvm, &p);
         break;
     }
     case KVM_GVM_PVTIME_UPDATE: {
         struct kvm_gvm_pvtime p;
         if (copy_from_user(&p, argp, sizeof(p)))
             return -EFAULT;
-        r = kvm_gvm_pvtime_update(kvm, &p);
+        r = kvm_gvm_time_ensure(kvm);
+        if (!r)
+            r = kvm_gvm_pvtime_update(kvm, &p);
         break;
     }
 	case KVM_SET_TSS_ADDR:
@@ -10837,7 +10841,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 
 		if (kvm_check_request(KVM_REQ_UPDATE_CPU_DIRTY_LOGGING, vcpu))
 			static_call(kvm_x86_update_cpu_dirty_logging)(vcpu);
-#ifdef CONFIG_KVM_DSM
 		if (kvm_check_request(KVM_REQ_DSM_IRQ_FORWARD, vcpu)) {
 			int seq = atomic_inc_return(&kvm_exit_count);
 			vcpu->run->exit_reason = KVM_EXIT_DSM_SEND_IRQ;
@@ -10851,7 +10854,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 			r = 0;
 			goto out;
 		}
-#endif
 	}
 
 	if (kvm_check_request(KVM_REQ_EVENT, vcpu) || req_int_win ||
@@ -11412,11 +11414,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 	int r;
 
 	// printk("x86 kvm_run prepare\n");
-#ifdef CONFIG_KVM_DSM
 	/* Monotonic; QEMU parks remote vCPUs without ever issuing KVM_RUN. */
-	if (!READ_ONCE(vcpu->arch.gvm_runs_here))
+	if (!READ_ONCE(vcpu->arch.gvm_runs_here) && kvm_gvm_active(vcpu->kvm))
 		WRITE_ONCE(vcpu->arch.gvm_runs_here, true);
-#endif
 	vcpu_load(vcpu);
 	kvm_sigset_activate(vcpu);
 	kvm_run->flags = 0;
@@ -12655,10 +12655,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	mutex_init(&kvm->arch.apic_map_lock);
 	seqcount_raw_spinlock_init(&kvm->arch.pvclock_sc, &kvm->arch.tsc_write_lock);
 
-	ret = kvm_dsm_alloc(kvm);
-	if (ret < 0)
-		return ret;
-
+	mutex_init(&kvm->arch.dsm_lock);
 
 	kvm->arch.kvmclock_offset = -get_kvmclock_base_ns();
 

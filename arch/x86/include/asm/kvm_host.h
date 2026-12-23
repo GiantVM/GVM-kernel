@@ -998,7 +998,6 @@ struct kvm_vcpu_arch {
 
 	/* AMD MSRC001_0015 Hardware Configuration */
 	u64 msr_hwcr;
-#ifdef CONFIG_KVM_DSM
 	/* DSM interrupt forwarding */
     bool dsm_irq_forward_pending;
     /* GVM: set once this vCPU entered KVM_RUN on this host (remote vCPUs never do). */
@@ -1006,7 +1005,6 @@ struct kvm_vcpu_arch {
     u32 dsm_irq_forward_reg;     
     u32 dsm_irq_forward_val;      
     u32 dsm_irq_forward_dest_id;  
-#endif
 
 	/* pv related cpuid info */
 	struct {
@@ -1042,7 +1040,6 @@ struct kvm_lpage_info {
 };
 
 
-#ifdef CONFIG_KVM_DSM
 // #define KVM_DSMPF_DEBUG
 // #define KVM_DSM_DEBUG
 
@@ -1139,7 +1136,6 @@ struct kvm_dsm_memslots {
 	atomic_t lru_slot;
 	int used_slots;
 };
-#endif /* CONFIG_KVM_DSM */
 
 
 struct kvm_arch_memory_slot {
@@ -1479,8 +1475,8 @@ struct kvm_arch {
 
 
 
-#ifdef CONFIG_KVM_DSM
 	bool dsm_enabled;
+	bool gvm_shm_enabled;
 	u32 dsm_transport;
 	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;
@@ -1497,7 +1493,6 @@ struct kvm_arch {
 	char **cluster_iplist;
 
 
-#endif /* CONFIG_KVM_DSM */
 
 	bool guest_can_read_msr_platform_info;
 	bool exception_payload_enabled;
@@ -1630,7 +1625,7 @@ struct kvm_vm_stat {
 	u64 max_mmu_page_hash_collisions;
 	u64 max_mmu_rmap_size;
 
-	#if defined(CONFIG_KVM_DSM) & defined(KVM_DSM_PF_PROFILE)
+	#ifdef KVM_DSM_PF_PROFILE
 	ulong total_dsm_pfs;
 	ulong total_tx_bytes;
 	ulong total_tx_latency; /* in us */

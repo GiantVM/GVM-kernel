@@ -3111,10 +3111,8 @@ static void direct_pte_prefetch(struct kvm_vcpu *vcpu, u64 *sptep)
 	 * (mmu_lock) context, so we disable pte prefetch if
 	 * DSM is enabled.
 	 */
-#ifdef CONFIG_KVM_DSM
 	if (vcpu->kvm->arch.dsm_enabled)
 		return;
-#endif
 
 
 
@@ -4692,7 +4690,6 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 
 
 
-#ifdef CONFIG_KVM_DSM
 
 
 #define for_each_rmap_spte_nocheck(_rmap_head_, _iter_, _spte_)		\
@@ -4903,7 +4900,6 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 
 
 
-#endif
 
 
 

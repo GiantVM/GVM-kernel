@@ -5863,7 +5863,8 @@ static int handle_ept_violation(struct kvm_vcpu *vcpu)
 
 	int ret = kvm_mmu_page_fault(vcpu, gpa, error_code, NULL, 0);
 	
-	if (vcpu->run->exit_reason == KVM_EXIT_DSM_SEND_IRQ) {
+	if (vcpu->run->exit_reason == KVM_EXIT_DSM_SEND_IRQ &&
+	    kvm_gvm_active(vcpu->kvm)) {
 		return 0;
 	}
 

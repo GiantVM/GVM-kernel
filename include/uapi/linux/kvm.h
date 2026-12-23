@@ -1217,6 +1217,11 @@ struct kvm_ppc_resize_hpt {
 #define KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE 228
 #define KVM_CAP_ARM_SUPPORTED_BLOCK_SIZES 229
 #define KVM_CAP_X86_DSM 236
+/* GiantVM private KVM_CHECK_EXTENSION: supported per-VM backends. */
+#define KVM_CAP_GVM_TRANSPORTS 0x47564d01
+#define KVM_GVM_CAP_TCP        (1U << 0)
+#define KVM_GVM_CAP_RDMA       (1U << 1)
+#define KVM_GVM_CAP_SHM        (1U << 2)
 
 #ifdef KVM_CAP_IRQ_ROUTING
 

@@ -185,6 +185,9 @@ int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 	int ret = 0, i, iter_idx;
 	bool flag;
 
+	if (!kvm->arch.dsm_enabled)
+		return 0;
+
 	gfn_end = slot->base_gfn + slot->npages;
 	slots = __kvm_hvaslots(kvm);
 	for (gfn = slot->base_gfn; gfn < gfn_end; gfn += npages) {
@@ -267,6 +270,9 @@ void kvm_dsm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
 	hfn_t vfn;
 	int i,bkt;
 
+	if (!kvm->arch.dsm_enabled)
+		return;
+
 	/*
 	 * The slot passed in is exactly the memory slot marked invalid in the
 	 * current kvm_memslots, so we can find if the slot is in smm space.
@@ -315,13 +321,12 @@ static int __kvm_dsm_acquire_page(struct kvm *kvm,
 	int dsm_access;
 	// printk("__kvm_dsm_acquire_page");
 
+	if (!kvm->arch.dsm_enabled)
+		return ACC_ALL;
+
 	if (WARN_ON(kvm->mm != current->mm)){
 		printk("dsm_acquire_abnormal");
 		return -EINVAL;
-	}
-	if (!kvm->arch.dsm_enabled){
-		// printk("dsm_not_enabled");
-		return ACC_ALL;
 	}
 
 	/*
@@ -643,8 +648,8 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	if (params->dsm_id >= DSM_MAX_INSTANCES)
 		return -EINVAL;
 
-	if (kvm_gvm_shm_enabled(kvm))
-        return -EBUSY;
+	if (READ_ONCE(kvm->arch.gvm_shm_enabled))
+		return -EBUSY;
 	if (kvm->arch.dsm_enabled)
 		return ret;
 
@@ -652,7 +657,7 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 			params->dsm_id);
 
 	if (!kvm->arch.dsm_transport)
-		kvm->arch.dsm_transport = IS_ENABLED(CONFIG_KVM_DSM_RDMA) ?
+		kvm->arch.dsm_transport = kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA) ?
 			KVM_DSM_TRANSPORT_RDMA : KVM_DSM_TRANSPORT_TCP;
 	kvm->arch.dsm_network_ops = kvm_dsm_network_ops(kvm->arch.dsm_transport);
 	if (!kvm->arch.dsm_network_ops)
@@ -696,6 +701,12 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		goto out;
 	}
 
+	/* Ordinary VMs and SHM sessions need no DSM page directory. */
+	kvm->arch.dsm_hvaslots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
+	if (!kvm->arch.dsm_hvaslots) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	kvm->arch.dsm_enabled = true;
 	kvm->arch.dsm_id = params->dsm_id;
 	/* Do not expose a DSM server until the requested time service is ready.
@@ -710,7 +721,7 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		goto out;
 	}
 	/* TCP and RDMA time transports share this optional build feature. */
-	ret = IS_ENABLED(CONFIG_KVM_DSM_RDMA) ? kvm_gvm_time_start(kvm) : 0;
+	ret = kvm_gvm_time_start(kvm);
 	if (ret) {
 		pr_err("kvm-gvm-time: required transport unavailable (%d), refusing DSM startup\n",
 		       ret);
@@ -727,6 +738,8 @@ out:
 	kvm->arch.dsm_conn_socks = NULL;
 	kvm->arch.dsm_thread = NULL;
 	kvm->arch.dsm_enabled = false;
+	kvfree(kvm->arch.dsm_hvaslots);
+	kvm->arch.dsm_hvaslots = NULL;
 out_free_cluster_iplist:
 	for (i = 0; i < params->cluster_iplist_len; i++)
 		kfree(kvm->arch.cluster_iplist[i]);
@@ -735,23 +748,6 @@ out_free_cluster_iplist:
 	kvm->arch.cluster_iplist_len = 0;
 	kfree(user_cluster_iplist);
 // printk("kvm_dsm_init 647\n");
-	return ret;
-}
-
-int kvm_dsm_alloc(struct kvm *kvm)
-{
-	int ret;
-
-	mutex_init(&kvm->arch.dsm_lock);
-	/* TODO: number of nodes is not set in this moment. */
-	kvm->arch.dsm_hvaslots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
-	if (!kvm->arch.dsm_hvaslots)
-		return -ENOMEM;
-	ret = kvm_gvm_time_alloc(kvm);
-	if (ret) {
-		kvfree(kvm->arch.dsm_hvaslots);
-		kvm->arch.dsm_hvaslots = NULL;
-	}
 	return ret;
 }
 
@@ -1003,7 +999,13 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
         struct kvm_gvm_shm p;
         if (copy_from_user(&p, argp, sizeof(p)))
             return -EFAULT;
-        return kvm_gvm_shm_enable(kvm, &p);
+        r = kvm_gvm_time_ensure(kvm);
+        if (r)
+            return r;
+        mutex_lock(&kvm->arch.dsm_lock);
+        r = kvm_gvm_shm_enable(kvm, &p);
+        mutex_unlock(&kvm->arch.dsm_lock);
+        return r;
     }
 	case KVM_DSM_IPI : {
 		struct kvm_dipi_params params;
@@ -1078,10 +1080,6 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 			r = -EFAULT;
 			break;
 		}
-		if (kvm->arch.dsm_enabled) {
-			r = -EBUSY;
-			break;
-		}
 		if (method != KVM_DSM_TRANSPORT_TCP && method != KVM_DSM_TRANSPORT_RDMA) {
 			r = -EINVAL;
 			break;
@@ -1090,8 +1088,14 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 			r = -EOPNOTSUPP;
 			break;
 		}
-		kvm->arch.dsm_transport = method;
-		r = 0;
+		mutex_lock(&kvm->arch.dsm_lock);
+		if (kvm_gvm_active(kvm)) {
+			r = -EBUSY;
+		} else {
+			kvm->arch.dsm_transport = method;
+			r = 0;
+		}
+		mutex_unlock(&kvm->arch.dsm_lock);
 		break;
 	}
 	case KVM_DSM_ENABLE: {
@@ -1100,19 +1104,13 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 		if (copy_from_user(&params, argp, sizeof(params)))
 			goto out;
 
-		/* TODO: It would be better to ensure DSM mode is enabled before the VM
-		 * is started, not sure how this can be done properly, maybe using the
-		 * following code?
-		 *
-		 * r = -EINVAL;
-		 * if (kvm->created_vcpus)
-		 *     goto out;
-		 */
-		r = kvm_dsm_init(kvm, &params);
-		// printk("kvm_vm_ioctl_dsm 914, %d\n",r);
+		r = kvm_gvm_time_ensure(kvm);
 		if (r)
-			goto out;
-		break;
+			return r;
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = kvm_dsm_init(kvm, &params);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		return r;
 	}
 	case KVM_DSM_MEMCPY: {
 		struct kvm_dsm_memcpy cpy;

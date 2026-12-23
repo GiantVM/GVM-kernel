@@ -139,9 +139,7 @@ void kvm_lapic_sync_from_vapic(struct kvm_vcpu *vcpu);
 void kvm_lapic_sync_to_vapic(struct kvm_vcpu *vcpu);
 
 int kvm_x2apic_icr_write(struct kvm_lapic *apic, u64 data);
-#ifdef CONFIG_KVM_DSM
 bool kvm_gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr);
-#endif
 int kvm_x2apic_msr_write(struct kvm_vcpu *vcpu, u32 msr, u64 data);
 int kvm_x2apic_msr_read(struct kvm_vcpu *vcpu, u32 msr, u64 *data);
 

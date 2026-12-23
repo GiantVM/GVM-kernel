@@ -201,7 +201,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 		pte_access &= ~ACC_WRITE_MASK;
 	}
 
-#ifdef CONFIG_KVM_DSM
 	/*
 	 * We set SPTE_DSM_WRITEABLE only when the page is in DSM_MODIFIED state,
 	 * so that pages that should be write protected according to DSM protocol
@@ -212,7 +211,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 		// printk("!vcpu->kvm->arch.dsm_enabled");
 		spte |= shadow_dsm_writable_mask;
 	}
-#endif
 
 	if (shadow_me_value && !kvm_is_mmio_pfn(pfn))
 		spte |= shadow_me_value;

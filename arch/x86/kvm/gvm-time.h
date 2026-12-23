@@ -31,13 +31,16 @@ struct gvm_pvtime_page {
     u64 tsc_offset[GVM_PVTIME_VCPUS];
 };
 struct gvm_time_net;
-#ifdef CONFIG_KVM_DSM
-bool kvm_gvm_shm_enabled(struct kvm *kvm);
+static inline bool kvm_gvm_active(struct kvm *kvm)
+{
+	return kvm->arch.dsm_enabled || READ_ONCE(kvm->arch.gvm_shm_enabled);
+}
+
 int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p);
 int kvm_gvm_time_data_update(struct kvm *kvm, const struct kvm_gvm_time_data *v);
 int kvm_gvm_pvtime_update(struct kvm *kvm, const struct kvm_gvm_pvtime *p);
 void kvm_gvm_pvtime_vcpu(struct kvm_vcpu *vcpu);
-int kvm_gvm_time_alloc(struct kvm *kvm);
+int kvm_gvm_time_ensure(struct kvm *kvm);
 void kvm_gvm_time_free(struct kvm *kvm);
 int kvm_gvm_time_start(struct kvm *kvm);
 long kvm_gvm_time_read(struct kvm *kvm, u64 *value);
@@ -50,7 +53,7 @@ long kvm_gvm_coarse_page_receive(struct kvm *kvm, u64 op,
 long kvm_gvm_coarse_read(struct kvm *kvm, u64 *sec, u64 *nsec);
 long kvm_gvm_coarse_update(struct kvm *kvm, u64 sec, u64 nsec, bool valid);
 long kvm_gvm_coarse_hypercall(struct kvm_vcpu *vcpu, u64 op, u64 sec, u64 nsec);
-#ifdef CONFIG_KVM_DSM_RDMA
+#ifdef GVM_HAVE_RDMA
 int gvm_coarse_page_net_start(struct kvm *kvm, int owner, struct gvm_time_net **out);
 int gvm_time_net_start(struct kvm *kvm, struct gvm_time_net **out);
 void gvm_time_net_stop(struct gvm_time_net *net);
@@ -60,7 +63,7 @@ long gvm_coarse_net_call(struct gvm_time_net *net, unsigned int cpu, u64 op,
  u64 sec, u64 nsec, u64 *seconds, u64 *nanoseconds);
 #else
 static inline int gvm_coarse_page_net_start(struct kvm *k, int owner, struct gvm_time_net **o) { return -EOPNOTSUPP; }
-static inline int gvm_time_net_start(struct kvm *kvm, struct gvm_time_net **out) { return -EOPNOTSUPP; }
+static inline int gvm_time_net_start(struct kvm *kvm, struct gvm_time_net **out) { return 0; }
 static inline void gvm_time_net_stop(struct gvm_time_net *net) {}
 static inline struct gvm_time_publication *gvm_time_net_publication(struct gvm_time_net *net) { return NULL; }
 static inline long gvm_time_net_call(struct gvm_time_net *net, unsigned int cpu, u64 op, u64 value, u64 *result) { return -EOPNOTSUPP; }
@@ -68,21 +71,4 @@ static inline long gvm_coarse_net_call(struct gvm_time_net *n, unsigned int c,
  u64 o, u64 s, u64 ns, u64 *r, u64 *rn) { return -EOPNOTSUPP; }
 #endif
 long kvm_gvm_time_hypercall(struct kvm_vcpu *vcpu, u64 op, u64 value);
-#else
-static inline int kvm_gvm_time_data_update(struct kvm *k, const struct kvm_gvm_time_data *v) { return -EOPNOTSUPP; }
-static inline int kvm_gvm_pvtime_update(struct kvm *k, const struct kvm_gvm_pvtime *p) { return -EOPNOTSUPP; }
-static inline void kvm_gvm_pvtime_vcpu(struct kvm_vcpu *v) {}
-static inline bool kvm_gvm_coarse_page(struct kvm *k, gfn_t g) { return false; }
-static inline int kvm_gvm_coarse_page_level(struct kvm *k, gfn_t g) { return 3; }
-static inline kvm_pfn_t kvm_gvm_coarse_page_pfn(struct kvm *k, gfn_t g) { return KVM_PFN_ERR_FAULT; }
-static inline bool kvm_gvm_shm_enabled(struct kvm *kvm) { return false; }
-static inline long kvm_gvm_coarse_hypercall(struct kvm_vcpu *v, u64 o, u64 s, u64 n)
-{
-	return -EOPNOTSUPP;
-}
-static inline long kvm_gvm_time_hypercall(struct kvm_vcpu *vcpu, u64 op, u64 value)
-{
-	return -EOPNOTSUPP;
-}
-#endif
 #endif

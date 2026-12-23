@@ -56,12 +56,6 @@ static struct kvm_gvm_time *gvm_time_for(struct kvm *kvm)
 	return xa_load(&gvm_times, (unsigned long)kvm);
 }
 
-bool kvm_gvm_shm_enabled(struct kvm *kvm)
-{
-    struct kvm_gvm_time *t = gvm_time_for(kvm);
-    return t && READ_ONCE(t->shm);
-}
-
 /* Called before KVM_RUN. Memory sharing and CPU coordination are independent:
  * this does not enable DSM, create DSM slots, or start any network service. */
 int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
@@ -95,6 +89,7 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
     t->shm_node = p->node;
     kvm->arch.dsm_id = p->node;
     WRITE_ONCE(t->shm, found);
+    WRITE_ONCE(kvm->arch.gvm_shm_enabled, true);
     pr_info("kvm-gvm-shm: node %u joined; DSM disabled, time publication shared\n",
             p->node);
 out:
@@ -114,11 +109,12 @@ static void gvm_shm_leave(struct kvm_gvm_time *t)
         fput(g->file);
         kfree(g);
     }
+    WRITE_ONCE(t->kvm->arch.gvm_shm_enabled, false);
     t->shm = NULL;
     mutex_unlock(&gvm_shm_groups_lock);
 }
 
-int kvm_gvm_time_alloc(struct kvm *kvm)
+static int kvm_gvm_time_alloc(struct kvm *kvm)
 {
 	struct kvm_gvm_time *t = kzalloc(sizeof(*t), GFP_KERNEL);
 	int ret, i;
@@ -174,6 +170,23 @@ fail_pages:
         free_page((unsigned long)t->numa_pages[i]);
     kfree(t);
     return ret;
+}
+
+/* A plain VM must not reserve a guest page just because another VM
+ * uses the host's PV time service. Publish state only on explicit opt-in.
+ * Entries stay valid until VM destruction.
+ */
+int kvm_gvm_time_ensure(struct kvm *kvm)
+{
+	int ret = 0;
+
+	if (gvm_time_for(kvm))
+		return 0;
+	mutex_lock(&kvm->arch.dsm_lock);
+	if (!gvm_time_for(kvm))
+		ret = kvm_gvm_time_alloc(kvm);
+	mutex_unlock(&kvm->arch.dsm_lock);
+	return ret;
 }
 
 void kvm_gvm_time_free(struct kvm *kvm)

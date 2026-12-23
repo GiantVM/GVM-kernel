@@ -1292,7 +1292,6 @@ bool kvm_irq_delivery_to_apic_fast(struct kvm *kvm, struct kvm_lapic *src,
 	return ret;
 }
 
-#ifdef CONFIG_KVM_DSM
 static bool gvm_local_ipi = true;
 module_param(gvm_local_ipi, bool, 0644);
 MODULE_PARM_DESC(gvm_local_ipi,
@@ -1371,7 +1370,6 @@ bool kvm_gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr)
 	return found;
 }
 EXPORT_SYMBOL_GPL(kvm_gvm_ipi_targets_local);
-#endif
 
 /*
  * This routine tries to handle interrupts in posted mode, here is how
@@ -2751,9 +2749,8 @@ static int apic_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
 	val = *(u32*)data;
 	u32 reg = (offset & 0xff0);
 
-#ifdef CONFIG_KVM_DSM
     if ((reg == APIC_ICR || reg == APIC_ICR2) &&
-        (vcpu->kvm->arch.dsm_enabled || kvm_gvm_shm_enabled(vcpu->kvm))) {
+        kvm_gvm_active(vcpu->kvm)) {
 		int seq = atomic_inc_return(&kvm_icr_write_count);
         u32 dest_id = 0;
         kvm_lapic_reg_write(apic, reg, val);
@@ -2776,7 +2773,6 @@ static int apic_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
         
         return 0;  // 都退出
     }
-#endif
 	kvm_lapic_reg_write(apic, offset & 0xff0, val);
 	return 0;
 }
@@ -3546,10 +3542,8 @@ static int kvm_lapic_msr_write(struct kvm_lapic *apic, u32 reg, u64 data)
 	if (reg == APIC_ICR) {
 		int ret = kvm_x2apic_icr_write(apic, data);
 
-#ifdef CONFIG_KVM_DSM
 		/* INIT/SIPI and broadcasts miss the fixed-IPI fast path. */
-		if (!ret && (apic->vcpu->kvm->arch.dsm_enabled ||
-                     kvm_gvm_shm_enabled(apic->vcpu->kvm))) {
+		if (!ret && kvm_gvm_active(apic->vcpu->kvm)) {
 			struct kvm_run *run = apic->vcpu->run;
 
 			/* Already delivered above; peers would only touch parked copies. */
@@ -3562,7 +3556,6 @@ static int kvm_lapic_msr_write(struct kvm_lapic *apic, u32 reg, u64 data)
 			run->x2apic.id = apic->vcpu->vcpu_id;
 			run->x2apic.data = data;
 		}
-#endif
 		return ret;
 	}
 

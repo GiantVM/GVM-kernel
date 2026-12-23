@@ -3,10 +3,9 @@
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
 #include "dsm-util.h"
-#include "ktcp.h"
-#include "krdma.h"
 
-#ifdef CONFIG_KVM_DSM_TCP
+#ifdef CONFIG_INET
+#include "ktcp.h"
 static int ktcp_op_send(kconnection_t *c, const char *b, size_t n, unsigned long flags, const tx_add_t *tx)
 {
 	return ktcp_send(c, b, n, flags, tx);
@@ -53,7 +52,8 @@ static const struct kvm_network_ops ktcp_ops = {
 };
 #endif
 
-#ifdef CONFIG_KVM_DSM_RDMA
+#ifdef GVM_HAVE_RDMA
+#include "krdma.h"
 static int krdma_op_send(kconnection_t *c, const char *b, size_t n, unsigned long flags, const tx_add_t *tx)
 {
 	return krdma_send(c, b, n, flags, tx);
@@ -102,10 +102,10 @@ static const struct kvm_network_ops krdma_ops = {
 const struct kvm_network_ops *kvm_dsm_network_ops(u32 method)
 {
 	switch (method) {
-#ifdef CONFIG_KVM_DSM_TCP
+#ifdef CONFIG_INET
 	case KVM_DSM_TRANSPORT_TCP: return &ktcp_ops;
 #endif
-#ifdef CONFIG_KVM_DSM_RDMA
+#ifdef GVM_HAVE_RDMA
 	case KVM_DSM_TRANSPORT_RDMA: return &krdma_ops;
 #endif
 	default: return NULL;
