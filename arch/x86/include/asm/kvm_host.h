@@ -1043,7 +1043,6 @@ struct kvm_lpage_info {
 };
 
 
-#include <linux/kvm_gvm_types.h>
 
 
 struct kvm_arch_memory_slot {
@@ -1390,21 +1389,9 @@ struct kvm_arch {
 	bool dsm_enabled;
 	struct gvm_shm_group *gvm_shm;
 	struct gvm_irq_router *gvm_irqs;
-	struct gvm_notify *gvm_notify;
-	u32 dsm_transport;
-	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;
-	struct kvm_dsm_memslots *dsm_hvaslots;
-	struct mutex dsm_lock;
-
-	struct mutex conn_init_lock;
-
-	struct task_struct *dsm_thread;
-	kconnection_t **dsm_conn_socks;
-	bool dsm_stopped;
-
-	u32 cluster_iplist_len;
-	char **cluster_iplist;
+	const struct kvm_gvm_ops *gvm_ops;
+	struct kvm_gvm *gvm;
 
 
 
@@ -1539,11 +1526,6 @@ struct kvm_vm_stat {
 	u64 max_mmu_page_hash_collisions;
 	u64 max_mmu_rmap_size;
 
-	#ifdef KVM_DSM_PF_PROFILE
-	ulong total_dsm_pfs;
-	ulong total_tx_bytes;
-	ulong total_tx_latency; /* in us */
-	#endif
 };
 
 struct kvm_vcpu_stat {

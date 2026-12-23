@@ -26,7 +26,7 @@
 #include "hyperv.h"
 #include "mmu.h"
 #include "xen.h"
-#include "dsm.h"
+#include "gvm-ops.h"
 
 #include <linux/cpu.h>
 #include <linux/kvm_host.h>
@@ -286,7 +286,7 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic,
 	case HV_X64_MSR_SIEFP:
 		if ((data & HV_SYNIC_SIEFP_ENABLE) && !host &&
 		    !synic->dont_zero_synic_pages){
-			if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, data >> PAGE_SHIFT,
+			if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, data >> PAGE_SHIFT,
 						true) < 0) {
 				ret = 1;
 				break;
@@ -294,10 +294,10 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic,
 			if (kvm_clear_guest(vcpu->kvm,
 					    data & PAGE_MASK, PAGE_SIZE)) {
 				ret = 1;
-				kvm_dsm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
+				kvm_gvm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
 				break;
 			}
-			kvm_dsm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
+			kvm_gvm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
 		}
 		synic->evt_page = data;
 		if (!host)
@@ -307,7 +307,7 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic,
 		if ((data & HV_SYNIC_SIMP_ENABLE) && !host &&
 		    !synic->dont_zero_synic_pages) {
 			
-			if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, data >> PAGE_SHIFT,
+			if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, data >> PAGE_SHIFT,
 						true) < 0) {
 				ret = 1;
 				break;
@@ -317,10 +317,10 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic,
 			if (kvm_clear_guest(vcpu->kvm,
 					    data & PAGE_MASK, PAGE_SIZE)) {
 				ret = 1;
-				kvm_dsm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
+				kvm_gvm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
 				break;
 			}
-			kvm_dsm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
+			kvm_gvm_vcpu_release_page(vcpu, slot, data >> PAGE_SHIFT);
 		}
 		synic->msg_page = data;
 		if (!host)
@@ -794,13 +794,13 @@ static int synic_deliver_msg(struct kvm_vcpu_hv_synic *synic, u32 sint,
 	 * guest POV and thus the exact order here doesn't matter.
 	 */
 	struct kvm_memory_slot *slot;
-	if ((r = kvm_dsm_vcpu_acquire_page(vcpu, &slot, msg_page_gfn, false)) < 0)
+	if ((r = kvm_gvm_vcpu_acquire_page(vcpu, &slot, msg_page_gfn, false)) < 0)
 		return r;
 	r = kvm_vcpu_read_guest_page(vcpu, msg_page_gfn, &hv_hdr.message_type,
 				     msg_off + offsetof(struct hv_message,
 							header.message_type),
 				     sizeof(hv_hdr.message_type));
-	kvm_dsm_vcpu_release_page(vcpu, slot, msg_page_gfn);
+	kvm_gvm_vcpu_release_page(vcpu, slot, msg_page_gfn);
 	if (r < 0)
 		return r;
 
@@ -1202,7 +1202,7 @@ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 		goto out_unlock;
 
 	gfn = hv->hv_tsc_page >> HV_X64_MSR_TSC_REFERENCE_ADDRESS_SHIFT;
-	if (kvm_dsm_acquire(kvm, &slots, gfn_to_gpa(gfn),
+	if (kvm_gvm_acquire(kvm, &slots, gfn_to_gpa(gfn),
 				sizeof(hv->tsc_ref), true) < 0)
 		goto out_unlock;
 	/*
@@ -1212,17 +1212,17 @@ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 	if (unlikely(kvm_read_guest(kvm, gfn_to_gpa(gfn),
 				    &tsc_seq, sizeof(tsc_seq))))
 		
-		{kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+		{kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_err;}
 
 	if (tsc_seq && tsc_page_update_unsafe(hv)) {
 		if (kvm_read_guest(kvm, gfn_to_gpa(gfn), &hv->tsc_ref, sizeof(hv->tsc_ref))){
-			kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+			kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 			goto out_err;
 		}
 
 		hv->hv_tsc_page_status = HV_TSC_PAGE_SET;
-		kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+		kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_unlock;
 	}
 
@@ -1233,18 +1233,18 @@ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 	hv->tsc_ref.tsc_sequence = 0;
 	if (kvm_write_guest(kvm, gfn_to_gpa(gfn),
 			    &hv->tsc_ref, sizeof(hv->tsc_ref.tsc_sequence)))
-				{kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+				{kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_err;
 				}
 
 	if (!compute_tsc_page_parameters(hv_clock, &hv->tsc_ref))
-		{kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+		{kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_err;}
 
 	/* Ensure sequence is zero before writing the rest of the struct.  */
 	smp_wmb();
 	if (kvm_write_guest(kvm, gfn_to_gpa(gfn), &hv->tsc_ref, sizeof(hv->tsc_ref)))
-	{kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+	{kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_err;
 	}
 
@@ -1261,12 +1261,12 @@ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 	hv->tsc_ref.tsc_sequence = tsc_seq;
 	if (kvm_write_guest(kvm, gfn_to_gpa(gfn),
 			    &hv->tsc_ref, sizeof(hv->tsc_ref.tsc_sequence)))
-			{kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+			{kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 		goto out_err;
 			}
 
 	hv->hv_tsc_page_status = HV_TSC_PAGE_SET;
-	kvm_dsm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
+	kvm_gvm_release(kvm, slots, gfn_to_gpa(gfn), sizeof(hv->tsc_ref));
 	goto out_unlock;
 
 out_err:

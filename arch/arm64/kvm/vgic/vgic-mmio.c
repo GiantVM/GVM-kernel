@@ -9,6 +9,7 @@
 #include <linux/irq.h>
 #include <linux/kvm.h>
 #include <linux/kvm_host.h>
+#include "gvm-ops.h"
 #include <kvm/iodev.h>
 #include <kvm/arm_arch_timer.h>
 #include <kvm/arm_vgic.h>
@@ -1076,11 +1077,7 @@ static int dispatch_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev,
 	case IODEV_DIST:
 		region->write(vcpu, addr, len, data);
 		if (READ_ONCE(vcpu->kvm->arch.local_cpu_num)) {
-			vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
-				.kind = KVM_GVM_ARM_DIST, .source = vcpu->vcpu_id,
-				.address = addr, .flags = len, .value = data,
-			};
-			kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+			kvm_gvm_forward(vcpu, KVM_GVM_ARM_DIST, 0, addr, data, len);
 		}
 		break;
 	case IODEV_REDIST:

@@ -36,7 +36,7 @@
 bool kvm_dsm_dbg_verbose = 0;
 #endif
 
-/* Sized at connection creation; changing this requires reloading KVM. */
+/* Sized at connection creation; changing this requires reloading kvm-gvm. */
 static unsigned int dsm_conn_threads = 16;
 
 static int dsm_conn_threads_set(const char *val, const struct kernel_param *kp)
@@ -117,7 +117,7 @@ int kvm_dsm_register_memslot_hva(struct kvm *kvm, struct kvm_memory_slot *slot,
 			goto out_free;
 	}
 
-	rcu_assign_pointer(kvm->arch.dsm_hvaslots, slots);
+	rcu_assign_pointer(kvm->arch.gvm->dsm_hvaslots, slots);
 	synchronize_srcu_expedited(&kvm->srcu);
 	kvfree(old_slots);
 	return 0;
@@ -156,6 +156,8 @@ int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 				bool is_smm;
 				gfn_iter = __kvm_dsm_vfn_to_gfn(hvaslot, true, hvaslot->base_vfn,
 						&is_smm, &iter_idx,NULL);
+				if (gfn_iter == ~0ULL)
+					break;
 				if (!!is_smm == !!as_id && gfn_iter <= gfn && gfn_iter +
 						hvaslot->npages > gfn) {
 					flag = true;
@@ -505,7 +507,7 @@ static int kvm_dsm_threadfn(void *data)
 	ret = get_dsm_address(kvm, kvm->arch.dsm_id, &addr);
 	if (ret < 0)
 		return ret;
-	ret = kvm->arch.dsm_network_ops->listen(addr.host, addr.port, &listen_sock);
+	ret = kvm->arch.gvm->dsm_network_ops->listen(addr.host, addr.port, &listen_sock);
 	if (ret < 0)
 		return ret;
 
@@ -519,7 +521,7 @@ static int kvm_dsm_threadfn(void *data)
 			ret = 0;
 			goto out_listen_sock;
 		}
-		ret = kvm->arch.dsm_network_ops->accept(listen_sock, &accept_sock, 0);
+		ret = kvm->arch.gvm->dsm_network_ops->accept(listen_sock, &accept_sock, 0);
 		if (ret < 0) {
 			/* We only exit with -ERESTARTSYS when the kthread should stop. */
 			if (ret == -ERESTARTSYS)
@@ -555,7 +557,7 @@ static int kvm_dsm_threadfn(void *data)
 	}
 
 out_accept_sock:
-	kvm->arch.dsm_network_ops->release(accept_sock);
+	kvm->arch.gvm->dsm_network_ops->release(accept_sock);
 out_listen_sock:
 	/* Workers can still be waiting for a forwarded reply. Join them
 	 * before releasing the outbound QPs and their completion queues.
@@ -575,21 +577,21 @@ out_listen_sock:
 				ret = status;
 			}
 		}
-		kvm->arch.dsm_network_ops->release(conn->sock);
+		kvm->arch.gvm->dsm_network_ops->release(conn->sock);
 		kfree(conn);
 	}
 
 	for (i = 0; i < DSM_MAX_INSTANCES; i++) {
-		if (kvm->arch.dsm_conn_socks[i]) {
-			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[i]);
+		if (kvm->arch.gvm->dsm_conn_socks[i]) {
+			kvm->arch.gvm->dsm_network_ops->release(kvm->arch.gvm->dsm_conn_socks[i]);
 		}
-		if (kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]) {
-			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]);
+		if (kvm->arch.gvm->dsm_conn_socks[DSM_MAX_INSTANCES + i]) {
+			kvm->arch.gvm->dsm_network_ops->release(kvm->arch.gvm->dsm_conn_socks[DSM_MAX_INSTANCES + i]);
 		}
 	}
-	kfree(kvm->arch.dsm_conn_socks);
+	kfree(kvm->arch.gvm->dsm_conn_socks);
 
-	kvm->arch.dsm_network_ops->release(listen_sock);
+	kvm->arch.gvm->dsm_network_ops->release(listen_sock);
 
 	kvm_dsm_report_profile(kvm);
 	clean_couter();
@@ -621,18 +623,18 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	dsm_debug("Enable kvm dsm mode, this kvm instance will be node-%u\n",
 			params->dsm_id);
 
-	if (!kvm->arch.dsm_transport)
-		kvm->arch.dsm_transport = kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA) ?
+	if (!kvm->arch.gvm->dsm_transport)
+		kvm->arch.gvm->dsm_transport = kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA) ?
 			KVM_DSM_TRANSPORT_RDMA : KVM_DSM_TRANSPORT_TCP;
-	kvm->arch.dsm_network_ops = kvm_dsm_network_ops(kvm->arch.dsm_transport);
-	if (!kvm->arch.dsm_network_ops)
+	kvm->arch.gvm->dsm_network_ops = kvm_dsm_network_ops(kvm->arch.gvm->dsm_transport);
+	if (!kvm->arch.gvm->dsm_network_ops)
 		return -EOPNOTSUPP;
 
 	/* Deep copy cluster_iplist from user space. */
-	kvm->arch.cluster_iplist_len = params->cluster_iplist_len;
-	kvm->arch.cluster_iplist = (char **)kzalloc(sizeof(void *) *
+	kvm->arch.gvm->cluster_iplist_len = params->cluster_iplist_len;
+	kvm->arch.gvm->cluster_iplist = (char **)kzalloc(sizeof(void *) *
 			params->cluster_iplist_len, GFP_KERNEL);
-	if (!kvm->arch.cluster_iplist)
+	if (!kvm->arch.gvm->cluster_iplist)
 		return -ENOMEM;
 	user_cluster_iplist = (char **)kzalloc(sizeof(void *) *
 			params->cluster_iplist_len, GFP_KERNEL);
@@ -646,12 +648,12 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		goto out_free_cluster_iplist;
 	}
 	for (i = 0; i < params->cluster_iplist_len; i++) {
-		kvm->arch.cluster_iplist[i] = (char *)kmalloc(20, GFP_KERNEL);
-		if (!kvm->arch.cluster_iplist[i]) {
+		kvm->arch.gvm->cluster_iplist[i] = (char *)kmalloc(20, GFP_KERNEL);
+		if (!kvm->arch.gvm->cluster_iplist[i]) {
 			ret = -ENOMEM;
 			goto out_free_cluster_iplist;
 		}
-		ret = strncpy_from_user(kvm->arch.cluster_iplist[i], user_cluster_iplist[i], 20);
+		ret = strncpy_from_user(kvm->arch.gvm->cluster_iplist[i], user_cluster_iplist[i], 20);
 		if (ret < 0)
 			goto out_free_cluster_iplist;
 		if (ret == 20) {
@@ -660,22 +662,22 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		}
 	}
 
-	mutex_init(&kvm->arch.conn_init_lock);
+	mutex_init(&kvm->arch.gvm->conn_init_lock);
 
 	pr_info("kvm-dsm: node %u method=%s\n", params->dsm_id,
-		kvm->arch.dsm_transport == KVM_DSM_TRANSPORT_TCP ? "tcp" : "rdma");
+		kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_TCP ? "tcp" : "rdma");
 
-	kvm->arch.dsm_conn_socks = kzalloc(DSM_MAX_INSTANCES * 2 *
+	kvm->arch.gvm->dsm_conn_socks = kzalloc(DSM_MAX_INSTANCES * 2 *
 			sizeof(kconnection_t *), GFP_KERNEL);
-	if (kvm->arch.dsm_conn_socks == NULL) {
+	if (kvm->arch.gvm->dsm_conn_socks == NULL) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
 	/* Ordinary VMs and SHM sessions need no DSM page directory. */
 	ret = 0;
-	kvm->arch.dsm_hvaslots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
-	if (!kvm->arch.dsm_hvaslots) {
+	kvm->arch.gvm->dsm_hvaslots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
+	if (!kvm->arch.gvm->dsm_hvaslots) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -698,26 +700,26 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		ret = PTR_ERR(thread);
 		goto out;
 	}
-	kvm->arch.dsm_thread = thread;
+	kvm->arch.gvm->dsm_thread = thread;
 	wake_up_process(thread);
 	kfree(user_cluster_iplist);
 	return 0;
 
 out:
-	kfree(kvm->arch.dsm_conn_socks);
-	kvm->arch.dsm_conn_socks = NULL;
-	kvm->arch.dsm_thread = NULL;
+	kfree(kvm->arch.gvm->dsm_conn_socks);
+	kvm->arch.gvm->dsm_conn_socks = NULL;
+	kvm->arch.gvm->dsm_thread = NULL;
 	mutex_lock(&kvm->lock);
 	WRITE_ONCE(kvm->arch.dsm_enabled, false);
 	mutex_unlock(&kvm->lock);
-	kvfree(kvm->arch.dsm_hvaslots);
-	kvm->arch.dsm_hvaslots = NULL;
+	kvfree(kvm->arch.gvm->dsm_hvaslots);
+	kvm->arch.gvm->dsm_hvaslots = NULL;
 out_free_cluster_iplist:
 	for (i = 0; i < params->cluster_iplist_len; i++)
-		kfree(kvm->arch.cluster_iplist[i]);
-	kfree(kvm->arch.cluster_iplist);
-	kvm->arch.cluster_iplist = NULL;
-	kvm->arch.cluster_iplist_len = 0;
+		kfree(kvm->arch.gvm->cluster_iplist[i]);
+	kfree(kvm->arch.gvm->cluster_iplist);
+	kvm->arch.gvm->cluster_iplist = NULL;
+	kvm->arch.gvm->cluster_iplist_len = 0;
 	kfree(user_cluster_iplist);
 // printk("kvm_dsm_init 647\n");
 	return ret;
@@ -725,12 +727,12 @@ out_free_cluster_iplist:
 
 void kvm_dsm_stop(struct kvm *kvm)
 {
-	struct task_struct *thread = xchg(&kvm->arch.dsm_thread, NULL);
+	struct task_struct *thread = xchg(&kvm->arch.gvm->dsm_thread, NULL);
 	int ret;
 
 	if (thread) {
 		printk(KERN_INFO "kvm-dsm: node-%d stopping dsm server\n", kvm->arch.dsm_id);
-		WRITE_ONCE(kvm->arch.dsm_stopped, true);
+		WRITE_ONCE(kvm->arch.gvm->dsm_stopped, true);
 		smp_mb();
 		send_sig(SIGKILL, thread, 1);
 		ret = kthread_stop(thread);
@@ -749,12 +751,12 @@ void kvm_dsm_free(struct kvm *kvm)
 
 	kvm_dsm_stop(kvm);
 	if (kvm->arch.dsm_enabled) {
-		for (i = 0; i < kvm->arch.cluster_iplist_len; i ++)
-			kfree(kvm->arch.cluster_iplist[i]);
-		kfree(kvm->arch.cluster_iplist);
+		for (i = 0; i < kvm->arch.gvm->cluster_iplist_len; i ++)
+			kfree(kvm->arch.gvm->cluster_iplist[i]);
+		kfree(kvm->arch.gvm->cluster_iplist);
 	}
 
-	slots = kvm->arch.dsm_hvaslots;
+	slots = kvm->arch.gvm->dsm_hvaslots;
 	if (!slots)
 		return;
 
@@ -791,7 +793,7 @@ static int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 
 #ifdef KVM_DSM_PF_PROFILE
 	ktime_get_real_ts64(&ts);
-	kvm->stat.total_tx_latency += ts.tv_sec * 1000 * 1000 + ts.tv_nsec / 1000
+	kvm->arch.gvm->total_tx_latency += ts.tv_sec * 1000 * 1000 + ts.tv_nsec / 1000
 		- start;
 #endif
 	return ret;
@@ -828,7 +830,7 @@ int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		}
 		npages = min(vfn_end - vfn, slot->base_vfn + slot->npages - vfn);
 
-		mutex_lock(&kvm->arch.dsm_lock);
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		for (i = 0; i < npages; i++) {
 			dsm_lock(kvm, slot, vfn + i,NULL);
 		}
@@ -870,7 +872,7 @@ out_unlock:
 			dsm_unlock_fast_path(slot, vfn + i, false);
 			dsm_unlock(kvm, slot, vfn + i,NULL);
 		}
-		mutex_unlock(&kvm->arch.dsm_lock);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		if (ret < 0)
 			goto out;
 	}
@@ -921,7 +923,7 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 			continue;
 		}
 
-		mutex_lock(&kvm->arch.dsm_lock);
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		for (i = 0; i < npages; i++) {
 			dsm_lock(kvm, slot, vfn + i,NULL);
 		}
@@ -953,7 +955,7 @@ out_unlock:
 			dsm_unlock_fast_path(slot, vfn + i, false);
 			dsm_unlock(kvm, slot, vfn + i,NULL);
 		}
-		mutex_unlock(&kvm->arch.dsm_lock);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		if (ret < 0)
 			goto out;
 	}
@@ -1063,14 +1065,14 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 			r = -EOPNOTSUPP;
 			break;
 		}
-		mutex_lock(&kvm->arch.dsm_lock);
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		if (kvm_gvm_active(kvm)) {
 			r = -EBUSY;
 		} else {
-			kvm->arch.dsm_transport = method;
+			kvm->arch.gvm->dsm_transport = method;
 			r = 0;
 		}
-		mutex_unlock(&kvm->arch.dsm_lock);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		break;
 	}
 	case KVM_DSM_ENABLE: {
@@ -1079,9 +1081,9 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 		if (copy_from_user(&params, argp, sizeof(params)))
 			goto out;
 
-		mutex_lock(&kvm->arch.dsm_lock);
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		r = kvm_dsm_init(kvm, &params);
-		mutex_unlock(&kvm->arch.dsm_lock);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		return r;
 	}
 	case KVM_GVM_DMA_TRY_PIN: {

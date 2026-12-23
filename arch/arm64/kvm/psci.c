@@ -7,6 +7,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/preempt.h>
 #include <linux/kvm_host.h>
+#include "gvm-ops.h"
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
@@ -123,14 +124,9 @@ static unsigned long kvm_psci_vcpu_on(struct kvm_vcpu *source_vcpu)
 		return PSCI_RET_INVALID_PARAMS;
 
 	if (!gvm_cpu_local(&kvm->arch, vcpu->vcpu_id)) {
-		source_vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
-			.kind = KVM_GVM_ARM_CPU_ON,
-			.source = source_vcpu->vcpu_id, .target = vcpu->vcpu_id,
-			.address = smccc_get_arg2(source_vcpu),
-			.value = smccc_get_arg3(source_vcpu),
-			.flags = kvm_vcpu_is_be(source_vcpu),
-		};
-		kvm_make_request(KVM_REQ_GVM_FORWARD, source_vcpu);
+		kvm_gvm_forward(source_vcpu, KVM_GVM_ARM_CPU_ON, vcpu->vcpu_id,
+				smccc_get_arg2(source_vcpu), smccc_get_arg3(source_vcpu),
+				kvm_vcpu_is_be(source_vcpu));
 		return PSCI_RET_SUCCESS;
 	}
 	return kvm_psci_start_cpu(vcpu, smccc_get_arg2(source_vcpu),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* GiantVM x86 interrupt routing. No sleeping or socket I/O under APIC locks. */
 #include <linux/kvm_host.h>
+#include "gvm-types.h"
 #include <linux/kthread.h>
 #include <linux/kfifo.h>
 #include <linux/net.h>
@@ -86,7 +87,7 @@ static void replicate_apic(struct kvm_vcpu *v, struct irq_msg *m)
 
 	if (!r || gvm_irq_remote(v))
 		return;
-	for (i = 0; i < v->kvm->arch.cluster_iplist_len; i++)
+	for (i = 0; i < v->kvm->arch.gvm->cluster_iplist_len; i++)
 		if (i != v->kvm->arch.dsm_id)
 			enqueue(&r->peer[i], m);
 }
@@ -431,12 +432,12 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 	int fds[DSM_MAX_INSTANCES], i, ret;
 	u32 *ids;
 
-	if (rdma && kvm->arch.dsm_transport != KVM_DSM_TRANSPORT_RDMA)
+	if (rdma && kvm->arch.gvm->dsm_transport != KVM_DSM_TRANSPORT_RDMA)
 		return -EINVAL;
 	if (copy_from_user(&cfg, arg, sizeof(cfg)))
 		return -EFAULT;
 	if (!kvm->arch.dsm_enabled || kvm->arch.gvm_irqs ||
-	    cfg.nodes != kvm->arch.cluster_iplist_len ||
+	    cfg.nodes != kvm->arch.gvm->cluster_iplist_len ||
 	    cfg.nodes < 2 || cfg.nodes > DSM_MAX_INSTANCES ||
 	    kvm->arch.dsm_id >= cfg.nodes || !irqchip_in_kernel(kvm) ||
 	    !cfg.cpus || cfg.cpus > KVM_MAX_VCPUS || cfg.cpus % cfg.nodes ||

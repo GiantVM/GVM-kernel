@@ -3,6 +3,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include "gvm-shm.h"
+#include "gvm-types.h"
 
 struct gvm_shm_group {
 	struct list_head link;
@@ -19,7 +20,7 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
 	struct file *file;
 	int ret = 0;
 
-	lockdep_assert_held(&kvm->arch.dsm_lock);
+	lockdep_assert_held(&kvm->arch.gvm->dsm_lock);
 	if (p->nodes != 2 || p->node >= p->nodes || p->flags)
 		return -EINVAL;
 	if (kvm_gvm_active(kvm))

@@ -45,7 +45,7 @@
 #include "cpuid.h"
 #include "hyperv.h"
 #include "smm.h"
-#include "dsm.h"
+#include "gvm-ops.h"
 #include "gvm-shm.h"
 #include "gvm-irq.h"
 
@@ -62,7 +62,6 @@
 #define MAX_APIC_VECTOR			256
 #define APIC_VECTORS_PER_REG		32
 
-static atomic_t kvm_icr_write_count = ATOMIC_INIT(0);
 static bool lapic_timer_advance_dynamic __read_mostly;
 #define LAPIC_TIMER_ADVANCE_ADJUST_MIN	100	/* clock cycles */
 #define LAPIC_TIMER_ADVANCE_ADJUST_MAX	10000	/* clock cycles */
@@ -825,37 +824,14 @@ static int __apic_accept_irq(struct kvm_lapic *apic, int delivery_mode,
 			     struct dest_map *dest_map);
 
 
-int exit_flag = 0;
-EXPORT_SYMBOL_GPL(exit_flag);
-
-int exit_flag2 = 0;
-EXPORT_SYMBOL_GPL(exit_flag2);
-
-// static DEFINE_SPINLOCK(gvm_lock);
-
 int kvm_apic_set_irq(struct kvm_vcpu *vcpu, struct kvm_lapic_irq *irq,
 		     struct dest_map *dest_map)
 {
 	struct kvm_lapic *apic = vcpu->arch.apic;
 
-	if (unlikely(gvm_irq_remote(vcpu)))
-		return gvm_irq_send(vcpu, irq, dest_map);
+	if (unlikely(kvm_gvm_irq_remote(vcpu)))
+		return kvm_gvm_irq_send(vcpu, irq, dest_map);
 
-    // if (unlikely(exit_flag == 1) && (vcpu->vcpu_id == 2)) {
-	// 	spin_lock(&gvm_lock);
-	// 	printk("--------------------------------vcpu2--------------------------------");
-	// 	printk("vcpu:%d kvm_lapic_irq structure:\n", vcpu->vcpu_id);
-    // 	printk("vector: %u\n", irq->vector);
-    // 	printk("delivery_mode: %u\n", irq->delivery_mode);
-    // 	printk("dest_mode: %u\n", irq->dest_mode);
-    // 	printk("level: %d\n", irq->level);
-    // 	printk("trig_mode: %u\n", irq->trig_mode);
-    // 	printk("shorthand: %u\n", irq->shorthand);
-    // 	printk("dest_id: %u\n", irq->dest_id);
-    // 	printk("msi_redir_hint: %d\n", irq->msi_redir_hint);
-	// 	printk("--------------------------vcpu2--------------------------------");
-	// 	spin_unlock(&gvm_lock);
-	// }
 
 	return __apic_accept_irq(apic, irq->delivery_mode, irq->vector,
 			irq->level, irq->trig_mode, dest_map);
@@ -921,12 +897,12 @@ static int pv_eoi_put_user(struct kvm_vcpu *vcpu, u8 val)
 	gfn_t gfn = vcpu->arch.pv_eoi.data.gpa >> PAGE_SHIFT;
 	int ret;
 
-	ret = kvm_dsm_vcpu_acquire_page(vcpu, &slot, gfn, true);
+	ret = kvm_gvm_vcpu_acquire_page(vcpu, &slot, gfn, true);
 	if (ret < 0)
 		return ret;
 	ret = kvm_write_guest_cached(vcpu->kvm, &vcpu->arch.pv_eoi.data, &val,
 				      sizeof(val));
-	kvm_dsm_vcpu_release_page(vcpu, slot, gfn);
+	kvm_gvm_vcpu_release_page(vcpu, slot, gfn);
 	return ret;
 }
 
@@ -939,12 +915,12 @@ static int pv_eoi_get_user(struct kvm_vcpu *vcpu, u8 *val)
 	gfn_t gfn = vcpu->arch.pv_eoi.data.gpa >> PAGE_SHIFT;
 	int ret;
 
-	ret = kvm_dsm_vcpu_acquire_page(vcpu, &slot, gfn, true);
+	ret = kvm_gvm_vcpu_acquire_page(vcpu, &slot, gfn, true);
 	if (ret < 0)
 		return ret;
 	ret = kvm_read_guest_cached(vcpu->kvm, &vcpu->arch.pv_eoi.data, val,
 				      sizeof(*val));
-	kvm_dsm_vcpu_release_page(vcpu, slot, gfn);
+	kvm_gvm_vcpu_release_page(vcpu, slot, gfn);
 	return ret;
 }
 
@@ -1193,7 +1169,7 @@ static bool kvm_apic_is_broadcast_dest(struct kvm *kvm, struct kvm_lapic **src,
  * means that the interrupt should be dropped.  In this case, *bitmap would be
  * zero and *dst undefined.
  */
-static inline bool kvm_apic_map_get_dest_lapic(struct kvm *kvm,
+bool kvm_apic_map_get_dest_lapic(struct kvm *kvm,
 		struct kvm_lapic **src, struct kvm_lapic_irq *irq,
 		struct kvm_apic_map *map, struct kvm_lapic ***dst,
 		unsigned long *bitmap)
@@ -1296,78 +1272,7 @@ bool kvm_irq_delivery_to_apic_fast(struct kvm *kvm, struct kvm_lapic *src,
 	return ret;
 }
 
-static bool gvm_vcpu_local(struct kvm_lapic *apic)
-{
-	return apic && READ_ONCE(apic->vcpu->arch.gvm_runs_here);
-}
 
-/*
- * True only when an x2APIC ICR write is a FIXED IPI and every destination
- * vCPU has entered KVM_RUN on this host. Remote vCPUs are parked by QEMU and
- * never run here, so they are never classified local; a local vCPU that has
- * not run yet, an empty destination set, broadcasts, INIT/SIPI/NMI/SMI and
- * all-including/all-but-self shorthands all return false and keep the
- * original forward-to-every-peer path. The peer's replay of a local-only IPI
- * only reaches its parked copies, so skipping it changes no guest-visible
- * delivery. Destinations are computed with the same map lookup used by
- * kvm_irq_delivery_to_apic_fast(); if the map cannot answer, every vCPU is
- * matched with kvm_apic_match_dest(), the reference semantics.
- */
-bool kvm_gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr)
-{
-	struct kvm *kvm = src->vcpu->kvm;
-	struct kvm_lapic_irq irq = {
-		.vector = (u32)icr & APIC_VECTOR_MASK,
-		.delivery_mode = (u32)icr & APIC_MODE_MASK,
-		.dest_mode = (u32)icr & APIC_DEST_MASK,
-		.level = ((u32)icr & APIC_INT_ASSERT) != 0,
-		.trig_mode = (u32)icr & APIC_INT_LEVELTRIG,
-		.shorthand = (u32)icr & APIC_SHORT_MASK,
-		.dest_id = (u32)(icr >> 32),
-	};
-	struct kvm_lapic **dst = NULL, *map_src = src;
-	struct kvm_apic_map *map;
-	struct kvm_vcpu *vcpu;
-	unsigned long bitmap, i;
-	bool ok, found = false;
-
-	if (!apic_x2apic_mode(src) || irq.delivery_mode != APIC_DM_FIXED)
-		return false;
-	if (irq.shorthand == APIC_DEST_SELF)
-		return true;	/* the sender is executing on this host */
-	if (irq.shorthand != APIC_DEST_NOSHORT || irq.dest_id == X2APIC_BROADCAST)
-		return false;
-
-	rcu_read_lock();
-	map = rcu_dereference(kvm->arch.apic_map);
-	ok = kvm_apic_map_get_dest_lapic(kvm, &map_src, &irq, map, &dst, &bitmap);
-	if (ok) {
-		for_each_set_bit(i, &bitmap, 16) {
-			if (!dst[i])
-				continue;
-			if (!gvm_vcpu_local(dst[i])) {
-				rcu_read_unlock();
-				return false;
-			}
-			found = true;
-		}
-	}
-	rcu_read_unlock();
-	if (ok)
-		return found;
-
-	kvm_for_each_vcpu(i, vcpu, kvm) {
-		if (!lapic_in_kernel(vcpu) ||
-		    !kvm_apic_match_dest(vcpu, src, irq.shorthand, irq.dest_id,
-					 irq.dest_mode))
-			continue;
-		if (!gvm_vcpu_local(vcpu->arch.apic))
-			return false;
-		found = true;
-	}
-	return found;
-}
-EXPORT_SYMBOL_GPL(kvm_gvm_ipi_targets_local);
 
 /*
  * This routine tries to handle interrupts in posted mode, here is how
@@ -1573,7 +1478,7 @@ static void kvm_ioapic_send_eoi(struct kvm_lapic *apic, int vector)
 
 	/* Eoi the ioapic only if the ioapic doesn't own the vector. */
 	if (unlikely(apic->vcpu->kvm->arch.gvm_irqs) &&
-	    gvm_irq_eoi(apic->vcpu, vector,
+	    kvm_gvm_irq_eoi(apic->vcpu, vector,
 			apic_test_vector(vector, apic->regs + APIC_TMR)))
 		return;
 
@@ -2720,7 +2625,7 @@ static int kvm_lapic_reg_write(struct kvm_lapic *apic, u32 reg, u32 val)
 	 * on relevant changes, i.e. this is a nop for most writes.
 	 */
 	if (!ret && unlikely(apic->vcpu->kvm->arch.gvm_irqs))
-		gvm_irq_apic_write(apic->vcpu, reg, val);
+		kvm_gvm_irq_apic_write(apic->vcpu, reg, val);
 	kvm_recalculate_apic_map(apic->vcpu->kvm);
 
 	return ret;
@@ -2756,7 +2661,6 @@ static int apic_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
 
 	if ((reg == APIC_ICR || reg == APIC_ICR2) &&
 	    !vcpu->kvm->arch.gvm_irqs && kvm_gvm_active(vcpu->kvm)) {
-		int seq = atomic_inc_return(&kvm_icr_write_count);
         u32 dest_id = 0;
         kvm_lapic_reg_write(apic, reg, val);
         if (reg == APIC_ICR) {
@@ -3429,7 +3333,7 @@ void kvm_lapic_sync_from_vapic(struct kvm_vcpu *vcpu)
 	if (!test_bit(KVM_APIC_CHECK_VAPIC, &vcpu->arch.apic_attention))
 		return;
 
-	if (kvm_dsm_vcpu_acquire(vcpu, &slots, vcpu->arch.apic->vapic_cache.gpa,
+	if (kvm_gvm_vcpu_acquire(vcpu, &slots, vcpu->arch.apic->vapic_cache.gpa,
 				  sizeof(u32), false) < 0)
 		return;
 	if (kvm_read_guest_cached(vcpu->kvm, &vcpu->arch.apic->vapic_cache, &data,
@@ -3438,7 +3342,7 @@ void kvm_lapic_sync_from_vapic(struct kvm_vcpu *vcpu)
 
 	apic_set_tpr(vcpu->arch.apic, data & 0xff);
 out:
-	kvm_dsm_vcpu_release(vcpu, slots, vcpu->arch.apic->vapic_cache.gpa,
+	kvm_gvm_vcpu_release(vcpu, slots, vcpu->arch.apic->vapic_cache.gpa,
 				  sizeof(u32));
 }
 
@@ -3490,12 +3394,12 @@ void kvm_lapic_sync_to_vapic(struct kvm_vcpu *vcpu)
 	data = (tpr & 0xff) | ((max_isr & 0xf0) << 8) | (max_irr << 24);
 
 
-	if (kvm_dsm_vcpu_acquire(vcpu, &slots, vcpu->arch.apic->vapic_cache.gpa,
+	if (kvm_gvm_vcpu_acquire(vcpu, &slots, vcpu->arch.apic->vapic_cache.gpa,
 				sizeof(u32), true) < 0)
 		return;
 	kvm_write_guest_cached(vcpu->kvm, &vcpu->arch.apic->vapic_cache, &data,
 				sizeof(u32));
-	kvm_dsm_vcpu_release(vcpu, slots, vcpu->arch.apic->vapic_cache.gpa,
+	kvm_gvm_vcpu_release(vcpu, slots, vcpu->arch.apic->vapic_cache.gpa,
 				sizeof(u32));
 }
 

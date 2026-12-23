@@ -3,6 +3,7 @@
 #include <linux/eventfd.h>
 #include <linux/kthread.h>
 #include <linux/kvm_host.h>
+#include "gvm-types.h"
 #include <linux/net.h>
 #include <net/sock.h>
 #include <kvm/iodev.h>
@@ -219,7 +220,7 @@ static int change_route(struct notify_peer *p, struct notice *m)
 
 static int receive(struct notify_peer *p, struct notice *m)
 {
-	struct gvm_notify *n = p->kvm->arch.gvm_notify;
+	struct gvm_notify *n = p->kvm->arch.gvm->gvm_notify;
 	struct local_route *r;
 	int ret = 0;
 
@@ -346,7 +347,7 @@ static int publish(struct gvm_notify *n, struct notice *key)
 
 int gvm_notify_export(struct kvm *kvm, void __user *arg)
 {
-	struct gvm_notify *n = smp_load_acquire(&kvm->arch.gvm_notify);
+	struct gvm_notify *n = smp_load_acquire(&kvm->arch.gvm->gvm_notify);
 	struct kvm_ioeventfd a;
 	struct eventfd_ctx *ctx;
 	struct local_route *r;
@@ -476,13 +477,13 @@ static void free_peers(struct gvm_notify *n)
 
 void gvm_notify_stop(struct kvm *kvm)
 {
-	stop_peers(kvm->arch.gvm_notify);
+	stop_peers(kvm->arch.gvm->gvm_notify);
 }
 
 void gvm_notify_free(struct kvm *kvm)
 {
-	free_peers(kvm->arch.gvm_notify);
-	kvm->arch.gvm_notify = NULL;
+	free_peers(kvm->arch.gvm->gvm_notify);
+	kvm->arch.gvm->gvm_notify = NULL;
 }
 
 static int make_worker(struct notify_peer *p, bool tx)
@@ -508,8 +509,8 @@ int gvm_notify_attach(struct kvm *kvm, void __user *arg)
 
 	if (copy_from_user(&cfg, arg, sizeof(cfg)))
 		return -EFAULT;
-	if (!kvm->arch.gvm_irqs || kvm->arch.gvm_notify ||
-	    cfg.nodes != kvm->arch.cluster_iplist_len ||
+	if (!kvm->arch.gvm_irqs || kvm->arch.gvm->gvm_notify ||
+	    cfg.nodes != kvm->arch.gvm->cluster_iplist_len ||
 	    cfg.nodes < 2 || cfg.nodes > DSM_MAX_INSTANCES)
 		return -EINVAL;
 	if (copy_from_user(fds, u64_to_user_ptr(cfg.fds), cfg.nodes * sizeof(int)))
@@ -544,7 +545,7 @@ int gvm_notify_attach(struct kvm *kvm, void __user *arg)
 		    p->sock->sk->sk_protocol != IPPROTO_TCP ||
 		    READ_ONCE(p->sock->sk->sk_state) != TCP_ESTABLISHED)
 			goto fail;
-		if (kvm->arch.dsm_transport == KVM_DSM_TRANSPORT_RDMA) {
+		if (kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_RDMA) {
 			struct gvm_irq_rdma *link;
 
 			link = gvm_irq_rdma_open(p->sock, kvm->arch.dsm_id < i,
@@ -563,7 +564,7 @@ int gvm_notify_attach(struct kvm *kvm, void __user *arg)
 		if (ret)
 			goto fail;
 	}
-	smp_store_release(&kvm->arch.gvm_notify, n);
+	smp_store_release(&kvm->arch.gvm->gvm_notify, n);
 	for (i = 0; i < cfg.nodes; i++) {
 		if (n->peer[i]) {
 			wake_up_process(n->peer[i]->rx);

@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0
 ccflags-y += -I$(srctree)/virt/kvm/gvm
+kvm-y += $(KVM)/gvm/core.o
 
-# Per-VM opt-in. Build the available backends with KVM, never link a
-# built-in KVM against a modular InfiniBand core.
-kvm-y += $(KVM)/gvm/dsm.o $(KVM)/gvm/dsm-util.o $(KVM)/gvm/dsm-network.o $(KVM)/gvm/ivy.o
-kvm-$(CONFIG_INET) += $(KVM)/gvm/ktcp.o
-ifneq ($(filter y $(CONFIG_KVM),$(CONFIG_INFINIBAND)),)
+# Independent of whether KVM itself is built in or modular.
+ifdef CONFIG_KVM
+ifdef CONFIG_MODULES
+obj-m += kvm-gvm.o
+kvm-gvm-y := $(KVM)/gvm/module.o $(KVM)/gvm/rmap.o gvm-arch.o \
+	$(KVM)/gvm/dsm.o $(KVM)/gvm/dsm-util.o $(KVM)/gvm/dsm-network.o \
+	$(KVM)/gvm/ivy.o
+kvm-gvm-$(CONFIG_INET) += $(KVM)/gvm/ktcp.o
+ifneq ($(filter y m,$(CONFIG_INFINIBAND)),)
 ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)
 ccflags-y += -DGVM_HAVE_RDMA
-kvm-y += $(KVM)/gvm/krdma.o
+kvm-gvm-y += $(KVM)/gvm/krdma.o
 ifeq ($(SRCARCH),x86)
-kvm-y += gvm-irq-rdma.o
+kvm-gvm-y += gvm-irq-rdma.o
+endif
+endif
 endif
 endif
 endif

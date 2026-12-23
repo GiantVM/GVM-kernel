@@ -21,6 +21,7 @@
 #include <linux/kthread.h>
 #include <linux/sched/signal.h>
 #include <linux/kvm_host.h>
+#include "gvm-types.h"
 
 #include "krdma.h"
 

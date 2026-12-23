@@ -33,6 +33,7 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/kvm_host.h>
+#include "gvm-types.h"
 
 #include "ktcp.h"
 #include "dsm-util.h"

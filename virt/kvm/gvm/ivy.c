@@ -129,28 +129,28 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 	size_t size = sizeof(*req) + (req->req_type == DSM_DMA_WRITE ? req->bytes : 0);
 	size_t capacity = dma ? req->bytes : PAGE_SIZE;
 
-	if (kvm->arch.dsm_stopped)
+	if (kvm->arch.gvm->dsm_stopped)
 		return -EINVAL;
 
 	if (!from_server)
-		conn_sock = &kvm->arch.dsm_conn_socks[dest_id];
+		conn_sock = &kvm->arch.gvm->dsm_conn_socks[dest_id];
 	else {
-		conn_sock = &kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + dest_id];
+		conn_sock = &kvm->arch.gvm->dsm_conn_socks[DSM_MAX_INSTANCES + dest_id];
 	}
 
 	/*
 	 * Mutiple vCPUs/servers may connect to a remote node simultaneously.
 	 */
 	if (*conn_sock == NULL) {
-		mutex_lock(&kvm->arch.conn_init_lock);
+		mutex_lock(&kvm->arch.gvm->conn_init_lock);
 		if (*conn_sock == NULL) {
 			ret = kvm_dsm_connect(kvm, dest_id, conn_sock);
 			if (ret < 0) {
-				mutex_unlock(&kvm->arch.conn_init_lock);
+				mutex_unlock(&kvm->arch.gvm->conn_init_lock);
 				return ret;
 			}
 		}
-		mutex_unlock(&kvm->arch.conn_init_lock);
+		mutex_unlock(&kvm->arch.gvm->conn_init_lock);
 	}
 
 	dsm_debug_v("kvm[%d] sent request[0x%x] to kvm[%d] req_type[%s] gfn[0x%llx,%d]",
@@ -160,7 +160,7 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 		// kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
 		// req->gfn, req->is_smm);
 // 
-	ret = kvm->arch.dsm_network_ops->send(*conn_sock, (const char *)req, size,
+	ret = kvm->arch.gvm->dsm_network_ops->send(*conn_sock, (const char *)req, size,
 						 dma ? DSM_SEND_COMPACT : 0, &tx_add);
 	if (ret < 0) {
 		dsm_debug_v("send request to kvm %d failed\n", dest_id);
@@ -169,12 +169,12 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 
 	retry_cnt = 0;
 	if (req->req_type == DSM_REQ_INVALIDATE) {
-		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, 1, 0, &tx_add);
+		ret = kvm->arch.gvm->dsm_network_ops->receive(*conn_sock, data, 1, 0, &tx_add);
 	}
 	else {
 retry:
-		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, capacity,
-				kvm->arch.dsm_transport == KVM_DSM_TRANSPORT_RDMA ?
+		ret = kvm->arch.gvm->dsm_network_ops->receive(*conn_sock, data, capacity,
+				kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_RDMA ?
 				0 : SOCK_NONBLOCK, &tx_add);
 		if (ret == -EAGAIN) {
 			retry_cnt++;
@@ -230,7 +230,7 @@ static int kvm_dsm_invalidate(struct kvm *kvm, gfn_t gfn, bool is_smm,
 		if (kvm->arch.dsm_id == holder)
 			continue;
 		/* Santiy check on copyset consistency. */
-		BUG_ON(holder >= kvm->arch.cluster_iplist_len);
+		BUG_ON(holder >= kvm->arch.gvm->cluster_iplist_len);
 
 		ret = kvm_dsm_fetch(kvm, holder, false, &req, &r, &resp);
 		if (ret < 0)
@@ -247,7 +247,7 @@ static int dsm_handle_invalidate_req(struct kvm *kvm, kconnection_t *conn_sock,
 {
 	int ret = 0;
 	char r;
-	if (dsm_is_pinned(slot, vfn) && !kvm->arch.dsm_stopped) {
+	if (dsm_is_pinned(slot, vfn) && !kvm->arch.gvm->dsm_stopped) {
 		*retry = true;
 		dsm_debug("kvm[%d] REQ_INV blocked by pinned gfn[%llu,%d], sleep then retry\n",
 				kvm->arch.dsm_id, req->gfn, req->is_smm);
@@ -281,7 +281,7 @@ static int dsm_handle_invalidate_req(struct kvm *kvm, kconnection_t *conn_sock,
 				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
 				req->is_smm, old_owner, req->msg_sender);
 	dsm_clear_copyset(slot, vfn);
-	ret = kvm->arch.dsm_network_ops->send(conn_sock, &r, 1, 0, tx_add);
+	ret = kvm->arch.gvm->dsm_network_ops->send(conn_sock, &r, 1, 0, tx_add);
 
 	dsm_unlock_fast_path(slot, vfn, true);
 	return ret < 0 ? ret : 0;
@@ -298,7 +298,7 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 	bool is_owner = false;
 	struct dsm_response resp;
 
-	if (dsm_is_pinned(slot, vfn) && !kvm->arch.dsm_stopped) {
+	if (dsm_is_pinned(slot, vfn) && !kvm->arch.gvm->dsm_stopped) {
 		*retry = true;
 		dsm_debug("kvm[%d] REQ_WRITE blocked by pinned gfn[%llu,%d], sleep then retry\n",
 				kvm->arch.dsm_id, req->gfn, req->is_smm);
@@ -377,7 +377,7 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 	tx_add->inv_copyset = resp.inv_copyset;
 	tx_add->version = resp.version;
 	length = dsm_maybe_zero(page, length);
-	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
+	ret = kvm->arch.gvm->dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		return ret;
 	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x\n",
@@ -419,7 +419,7 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 	};
 
 	/* READ transfers ownership too: both DMA pin modes must exclude it. */
-	if (dsm_is_pinned(slot, vfn) && !kvm->arch.dsm_stopped) {
+	if (dsm_is_pinned(slot, vfn) && !kvm->arch.gvm->dsm_stopped) {
 		*retry = true;
 		dsm_debug("kvm[%d] REQ_READ blocked by pinned gfn[0x%llx,%d], sleep then retry\n",
 				kvm->arch.dsm_id, req->gfn, req->is_smm);
@@ -505,7 +505,7 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 	tx_add->inv_copyset = resp.inv_copyset;
 	tx_add->version = resp.version;
 	length = dsm_maybe_zero(page, length);
-	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
+	ret = kvm->arch.gvm->dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		goto out;
 	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x,network_sent %d\n",
@@ -552,7 +552,7 @@ int ivy_dma_copy(struct kvm *kvm, unsigned long hva, void __user *buf,
 		return DMA_DECLINED;
 	owner = READ_ONCE(slot->vfn_dsm_state[vfn - slot->base_vfn].state) >>
 		DSM_STATE_SHIFT;
-	if (owner == kvm->arch.dsm_id || owner >= kvm->arch.cluster_iplist_len)
+	if (owner == kvm->arch.dsm_id || owner >= kvm->arch.gvm->cluster_iplist_len)
 		return DMA_DECLINED;
 	gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, &smm, NULL, NULL);
 	if (gfn == (gfn_t)-1)
@@ -685,7 +685,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 			goto out;
 		}
 
-		len = kvm->arch.dsm_network_ops->receive(conn_sock, page, DSM_FRAME_MAX,
+		len = kvm->arch.gvm->dsm_network_ops->receive(conn_sock, page, DSM_FRAME_MAX,
 							  0, &tx_add);
 
 		if (len <= 0) {
@@ -699,7 +699,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 			goto out;
 		memcpy(&req, page, sizeof(req));
 		if (req.requester == kvm->arch.dsm_id ||
-		    req.requester >= kvm->arch.cluster_iplist_len)
+		    req.requester >= kvm->arch.gvm->cluster_iplist_len)
 			goto out;
 		if (req.req_type == DSM_DMA_READ || req.req_type == DSM_DMA_WRITE) {
 			bool write = req.req_type == DSM_DMA_WRITE;
@@ -713,7 +713,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 			tx_add.version = dma_at_owner(kvm, &req, payload);
 			srcu_read_unlock(&kvm->srcu, idx);
 			len = !write && tx_add.version == DMA_DONE ? req.bytes : 0;
-			ret = kvm->arch.dsm_network_ops->send(conn_sock, payload, len,
+			ret = kvm->arch.gvm->dsm_network_ops->send(conn_sock, payload, len,
 							      DSM_SEND_COMPACT, &tx_add);
 			if (ret < 0)
 				goto out;
@@ -833,18 +833,18 @@ out:
 
 		for (;;) {
 			set_current_state(TASK_UNINTERRUPTIBLE);
-			if (READ_ONCE(kvm->arch.dsm_stopped) ||
+			if (READ_ONCE(kvm->arch.gvm->dsm_stopped) ||
 			    kthread_should_stop() || !left)
 				break;
 			left = schedule_timeout(left);
 		}
 		__set_current_state(TASK_RUNNING);
-		if (READ_ONCE(kvm->arch.dsm_stopped))
+		if (READ_ONCE(kvm->arch.gvm->dsm_stopped))
 			ret = 0;
 		else if (!xchg(&conn->disconnect_reported, true))
 			pr_err_ratelimited("kvm-dsm: node-%d peer disconnected while active\n",
 					   kvm->arch.dsm_id);
-	} else if (ret == -ERESTARTSYS && READ_ONCE(kvm->arch.dsm_stopped)) {
+	} else if (ret == -ERESTARTSYS && READ_ONCE(kvm->arch.gvm->dsm_stopped)) {
 		ret = 0;
 	}
 

@@ -206,7 +206,6 @@ struct kvm_protected_vm {
 	struct kvm_hyp_memcache teardown_mc;
 };
 
-#include <linux/kvm_gvm_types.h>
 
 struct kvm_arch {
 	struct kvm_s2_mmu mmu;
@@ -287,20 +286,9 @@ struct kvm_arch {
 	struct kvm_protected_vm pkvm;
 
 	bool dsm_enabled;
-	u32 dsm_transport;
-	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;
-	struct kvm_dsm_memslots *dsm_hvaslots;
-	struct mutex dsm_lock;
-
-	struct mutex conn_init_lock;
-
-	struct task_struct *dsm_thread;
-	kconnection_t **dsm_conn_socks;
-	bool dsm_stopped;
-
-	u32 cluster_iplist_len;
-	char **cluster_iplist;
+	const struct kvm_gvm_ops *gvm_ops;
+	struct kvm_gvm *gvm;
 	unsigned int local_cpu_num;
 };
 
@@ -925,11 +913,6 @@ static inline bool __vcpu_write_sys_reg_to_cpu(u64 val, int reg)
 
 struct kvm_vm_stat {
 	struct kvm_vm_stat_generic generic;
-	#ifdef KVM_DSM_PF_PROFILE
-	ulong total_dsm_pfs;
-	ulong total_tx_bytes;
-	ulong total_tx_latency; /* in us */
-	#endif
 };
 
 struct kvm_vcpu_stat {

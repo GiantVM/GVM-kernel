@@ -2,6 +2,7 @@
 #define ARCH_X86_KVM_DSM_UTIL_H
 
 #include <linux/kvm_host.h>
+#include "gvm-types.h"
 #include <linux/jhash.h>
 #include <linux/net.h>
 
@@ -108,7 +109,7 @@ struct dsm_conn {
 	struct task_struct *threads[];
 };
 
-/* mmu.c */
+/* rmap.c */
 extern int kvm_dsm_rmap_add(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, bool backup,
 		gfn_t gfn, hfn_t vfn, unsigned long npages);
 extern void kvm_dsm_rmap_remove(struct kvm *kvm,struct kvm_dsm_memory_slot *slot, bool backup,
@@ -139,7 +140,7 @@ static inline uint32_t jhash32(const void *s, int n)
 
 static inline struct kvm_dsm_memslots *__kvm_hvaslots(struct kvm *kvm)
 {
-	return rcu_dereference_check(kvm->arch.dsm_hvaslots,
+	return rcu_dereference_check(kvm->arch.gvm->dsm_hvaslots,
 			srcu_read_lock_held(&kvm->srcu)
 			|| lockdep_is_held(&kvm->slots_lock));
 }

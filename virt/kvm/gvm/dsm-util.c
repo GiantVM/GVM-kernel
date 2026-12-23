@@ -33,7 +33,7 @@ int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr)
 	}
 	// printk("get_dsm_address 34");
 	sprintf(addr->port, "%d", 37710 + dsm_id);
-	addr->host = kvm->arch.cluster_iplist[dsm_id];
+	addr->host = kvm->arch.gvm->cluster_iplist[dsm_id];
 
 	return 0;
 }
@@ -261,7 +261,7 @@ int kvm_dsm_connect(struct kvm *kvm, int dest_id, kconnection_t **conn_sock)
 		return ret;
 	}
 
-	ret = kvm->arch.dsm_network_ops->connect(addr.host, addr.port, conn_sock);
+	ret = kvm->arch.gvm->dsm_network_ops->connect(addr.host, addr.port, conn_sock);
 	if (ret < 0) {
 		printk(KERN_ERR "kvm-dsm: node-%d failed to connect to node-%d\n",
 				kvm->arch.dsm_id, dest_id);
@@ -303,8 +303,8 @@ void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 	unsigned long index;
 
 	/* Data race here doesn't matter, I suppose. */
-	kvm->stat.total_dsm_pfs++;
-	kvm->stat.total_tx_bytes += resp_len;
+	kvm->arch.gvm->total_dsm_pfs++;
+	kvm->arch.gvm->total_tx_bytes += resp_len;
 
 	index = vfn - slot->base_vfn;
 	/* Already serialized by the caller's per-page DSM lock. Diagnostic
@@ -394,12 +394,12 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	}
 
 	printk(KERN_INFO "kvm-dsm: node-%d total page faults %lu\n",
-			kvm->arch.dsm_id, kvm->stat.total_dsm_pfs);
+			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs);
 	printk(KERN_INFO "kvm-dsm: node-%d average bytes %lu\n",
-			kvm->arch.dsm_id, kvm->stat.total_dsm_pfs ?
-			kvm->stat.total_tx_bytes / kvm->stat.total_dsm_pfs : 0);
+			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs ?
+			kvm->arch.gvm->total_tx_bytes / kvm->arch.gvm->total_dsm_pfs : 0);
 	printk(KERN_INFO "kvm-dsm: node-%d average tx latency %luus\n",
-			kvm->arch.dsm_id, kvm->stat.total_dsm_pfs ?
-			kvm->stat.total_tx_latency / kvm->stat.total_dsm_pfs : 0);
+			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs ?
+			kvm->arch.gvm->total_tx_latency / kvm->arch.gvm->total_dsm_pfs : 0);
 }
 #endif

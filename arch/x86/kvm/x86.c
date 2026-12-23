@@ -36,7 +36,7 @@
 #include "lapic.h"
 #include "xen.h"
 #include "smm.h"
-#include "dsm.h"
+#include "gvm-ops.h"
 
 #include <linux/clocksource.h>
 #include <linux/interrupt.h>
@@ -204,7 +204,6 @@ module_param(eager_page_split, bool, 0644);
 static bool __read_mostly mitigate_smt_rsb;
 module_param(mitigate_smt_rsb, bool, 0444);
 
-static atomic_t kvm_exit_count = ATOMIC_INIT(0);
 
 /*
  * Restoring the host value for MSRs that are only consumed when running in
@@ -894,12 +893,12 @@ int load_pdptrs(struct kvm_vcpu *vcpu, unsigned long cr3)
 	/* Note the offset, PDPTRs are 32 byte aligned when using PAE paging. */
 
 	struct kvm_memory_slot *slot;
-	if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa_to_gfn(real_gpa), false) < 0)
+	if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, gpa_to_gfn(real_gpa), false) < 0)
 		return -EFAULT;
 
 	ret = kvm_vcpu_read_guest_page(vcpu, gpa_to_gfn(real_gpa), pdpte,
 				       cr3 & GENMASK(11, 5), sizeof(pdpte));
-	kvm_dsm_vcpu_release_page(vcpu, slot, gpa_to_gfn(real_gpa));
+	kvm_gvm_vcpu_release_page(vcpu, slot, gpa_to_gfn(real_gpa));
 	if (ret < 0)
 		return 0;
 
@@ -2370,11 +2369,11 @@ static void kvm_write_wall_clock(struct kvm *kvm, gpa_t wall_clock, int sec_hi_o
 	if (!wall_clock)
 		return;
 	struct kvm_memslots *slots;
-	if (kvm_dsm_acquire(kvm, &slots, wall_clock, sizeof(wc), true) < 0)
+	if (kvm_gvm_acquire(kvm, &slots, wall_clock, sizeof(wc), true) < 0)
 		return;
 	r = kvm_read_guest(kvm, wall_clock, &version, sizeof(version));
 	if (r) {
-		kvm_dsm_release(kvm, slots, wall_clock, sizeof(wc));
+		kvm_gvm_release(kvm, slots, wall_clock, sizeof(wc));
 		return;
 	}
 
@@ -2384,7 +2383,7 @@ static void kvm_write_wall_clock(struct kvm *kvm, gpa_t wall_clock, int sec_hi_o
 	++version;
 
 	if (kvm_write_guest(kvm, wall_clock, &version, sizeof(version))){
-		kvm_dsm_release(kvm, slots, wall_clock, sizeof(wc));
+		kvm_gvm_release(kvm, slots, wall_clock, sizeof(wc));
 		return;
 	}
 
@@ -2409,7 +2408,7 @@ static void kvm_write_wall_clock(struct kvm *kvm, gpa_t wall_clock, int sec_hi_o
 
 	version++;
 	kvm_write_guest(kvm, wall_clock, &version, sizeof(version));
-	kvm_dsm_release(kvm, slots, wall_clock, sizeof(wc));
+	kvm_gvm_release(kvm, slots, wall_clock, sizeof(wc));
 }
 
 static void kvm_write_system_time(struct kvm_vcpu *vcpu, gpa_t system_time,
@@ -2720,6 +2719,14 @@ static inline bool kvm_check_tsc_unstable(void)
 	return check_tsc_unstable();
 }
 
+unsigned int kvm_gvm_tsc_khz(void)
+{
+	return kvm_caps.has_tsc_control && !kvm_check_tsc_unstable() &&
+	       boot_cpu_has(X86_FEATURE_CONSTANT_TSC) &&
+	       boot_cpu_has(X86_FEATURE_NONSTOP_TSC) ? tsc_khz : 0;
+}
+EXPORT_SYMBOL_NS_GPL(kvm_gvm_tsc_khz, KVM_GVM);
+
 /*
  * Infers attempts to synchronize the guest's tsc from host writes. Sets the
  * offset for the vcpu and tracks the TSC matching generation that the vcpu
@@ -2770,61 +2777,6 @@ static void __kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 offset, u64 tsc,
 	vcpu->arch.this_tsc_write = kvm->arch.cur_tsc_write;
 
 	kvm_track_tsc_matching(vcpu);
-}
-
-/*
- * DSM owners share a time origin, not a memory page. Install each new
- * slope at the current point on the previous line. Bound phase recovery
- * to 50 ppm over a one-second horizon. Never step the running VM.
- */
-static int gvm_set_tsc(struct kvm *kvm, void __user *argp)
-{
-	struct kvm_arch *ka = &kvm->arch;
-	struct kvm_gvm_tsc sample;
-	unsigned long flags;
-	u64 now, ratio, guest, target;
-	s64 error, ppb;
-
-	if (!READ_ONCE(ka->dsm_enabled) || !kvm_caps.has_tsc_control ||
-	    kvm_check_tsc_unstable() || !boot_cpu_has(X86_FEATURE_CONSTANT_TSC) ||
-	    !boot_cpu_has(X86_FEATURE_NONSTOP_TSC))
-		return -EOPNOTSUPP;
-	if (copy_from_user(&sample, argp, sizeof(sample)))
-		return -EFAULT;
-	if (!tsc_khz || sample.khz != tsc_khz ||
-	    sample.rate_ppb < -200000 || sample.rate_ppb > 200000)
-		return -EINVAL;
-
-	ppb = sample.rate_ppb;
-	ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
-				NSEC_PER_SEC + ppb, NSEC_PER_SEC);
-	raw_spin_lock_irqsave(&ka->tsc_write_lock, flags);
-	now = rdtsc_ordered();
-	if (now - sample.host_tsc > (u64)tsc_khz * 2000) {
-		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-		return -ESTALE;
-	}
-	target = sample.guest_tsc + kvm_scale_tsc(now - sample.host_tsc, ratio);
-	guest = target;
-	if (ka->gvm_tsc_generation) {
-		guest = kvm_scale_tsc(now, ka->gvm_tsc_ratio) + ka->gvm_tsc_offset;
-		error = clamp_t(s64, target - guest, -(s64)tsc_khz, (s64)tsc_khz);
-		ppb += clamp_t(s64, div_s64(error * 1000000, tsc_khz),
-			       -50000, 50000);
-		ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
-					NSEC_PER_SEC + ppb, NSEC_PER_SEC);
-	}
-	if (!ratio || ratio >= kvm_caps.max_tsc_scaling_ratio) {
-		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-		return -ERANGE;
-	}
-	ka->gvm_tsc_ratio = ratio;
-	ka->gvm_tsc_offset = guest - kvm_scale_tsc(now, ratio);
-	WRITE_ONCE(ka->gvm_tsc_generation, ka->gvm_tsc_generation + 1);
-	raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-	/* Running vCPUs must leave guest mode. Sleeping ones catch up at entry. */
-	kvm_make_all_cpus_request(kvm, KVM_REQ_GVM_TSC);
-	return 0;
 }
 
 /* Only the vCPU thread may touch its VMCS. Preserve guest WRMSR deltas. */
@@ -3890,7 +3842,7 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 		if (ret || msr_info->host_initiated || !kvm_gvm_active(vcpu->kvm))
 			return ret;
 		if (vcpu->kvm->arch.gvm_irqs) {
-			gvm_irq_apic_base(vcpu, data);
+			kvm_gvm_irq_apic_base(vcpu, data);
 		} else {
 			/* Legacy userspace routing for shared-memory VMs. */
 			vcpu->run->exit_reason = KVM_EXIT_DSM_APIC_BASE;
@@ -4703,24 +4655,22 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		r = 1;
 		break;
 	case KVM_CAP_GVM_IRQ_RDMA:
-		r = !!kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA);
+		r = !!(kvm_gvm_caps() & KVM_GVM_CAP_RDMA);
 		break;
 	case KVM_CAP_GVM_IOEVENTFD:
 	case KVM_CAP_GVM_DMA:
 	case KVM_CAP_GVM_IRQ_APIC_BASE:
 	case KVM_CAP_GVM_IRQ_LINKS:
-		r = IS_ENABLED(CONFIG_INET);
+		r = kvm_gvm_caps() && IS_ENABLED(CONFIG_INET);
 		break;
 	case KVM_CAP_GVM_TSC:
-		r = kvm_caps.has_tsc_control && !kvm_check_tsc_unstable() &&
-		    boot_cpu_has(X86_FEATURE_CONSTANT_TSC) &&
-		    boot_cpu_has(X86_FEATURE_NONSTOP_TSC) ? tsc_khz : 0;
+		r = kvm_gvm_caps() ? kvm_gvm_tsc_khz() : 0;
 		break;
 	case KVM_CAP_GVM_TRANSPORTS:
-		r = kvm_dsm_transports() | KVM_GVM_CAP_SHM;
+		r = kvm_gvm_caps();
 		break;
 	case KVM_CAP_X86_DSM:
-		r = !!kvm_dsm_transports();
+		r = !!(kvm_gvm_caps() & ~KVM_GVM_CAP_SHM);
 		break;
 	case KVM_CAP_EXIT_HYPERCALL:
 		r = KVM_EXIT_HYPERCALL_VALID_MASK;
@@ -6968,7 +6918,6 @@ static int kvm_vm_ioctl_set_clock(struct kvm *kvm, void __user *argp)
 	return 0;
 }
 
-extern int exit_flag;
 
 /*
  * The VMX PID table includes parked vCPU replicas. Hardware IPI delivery
@@ -7229,16 +7178,6 @@ set_pit2_out:
 		break;
 	}
 #endif
-	case KVM_GVM_NOTIFY_LINKS:
-		mutex_lock(&kvm->arch.dsm_lock);
-		r = gvm_notify_attach(kvm, argp);
-		mutex_unlock(&kvm->arch.dsm_lock);
-		break;
-	case KVM_GVM_IOEVENTFD:
-		r = gvm_notify_export(kvm, argp);
-		break;
-	case KVM_GVM_SET_TSC:
-		return gvm_set_tsc(kvm, argp);
 	case KVM_SET_CLOCK:
 		r = kvm_vm_ioctl_set_clock(kvm, argp);
 		break;
@@ -7325,98 +7264,27 @@ set_pit2_out:
 		r = kvm_vm_ioctl_set_msr_filter(kvm, &filter);
 		break;
 	}
+	case KVM_GVM_NOTIFY_LINKS:
+	case KVM_GVM_IOEVENTFD:
+	case KVM_GVM_SET_TSC:
 	case KVM_GVM_IRQ_RDMA_LINKS:
 	case KVM_GVM_IRQ_LINKS:
-		mutex_lock(&kvm->arch.dsm_lock);
-		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
-		mutex_unlock(&kvm->arch.dsm_lock);
-		return r;
-	case KVM_GVM_SHM_ENABLE: {
-		struct kvm_gvm_shm p;
-
-		if (copy_from_user(&p, argp, sizeof(p)))
-			return -EFAULT;
-		mutex_lock(&kvm->arch.dsm_lock);
-		r = kvm_gvm_shm_enable(kvm, &p);
-		if (!r)
-			gvm_inhibit_apicv(kvm);
-		mutex_unlock(&kvm->arch.dsm_lock);
-		return r;
-	}
-	case KVM_DSM_IPI: {
-		struct kvm_dipi_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		exit_flag = 1;
-		kvm_lapic_reg_write_remote(vcpu->arch.apic, params.val, params.val2, params.dest_id);
-		exit_flag = 0;
-		break;
-	}
-	case KVM_DSM_X2APIC: {
-		struct kvm_x2apic_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		kvm_x2apic_icr_write(vcpu->arch.apic, params.data);
-		break;
-	}
-	case KVM_DSM_APIC_BASE: {
-		struct kvm_apic_base_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		struct msr_data msr_info =
-		{
-			.host_initiated = params.host,
-			.index = params.index,
-			.data = params.data,
-		};
-
-		/* APIC mode changes touch VMCS state. This VM ioctl runs on
-		 * a forwarding thread, outside the normal vCPU ioctl context. */
-		r = mutex_lock_killable(&vcpu->mutex);
-		if (r)
-			goto out;
-		vcpu_load(vcpu);
-		kvm_vcpu_srcu_read_lock(vcpu);
-		r = kvm_set_apic_base(vcpu, &msr_info) ? -EINVAL : 0;
-		kvm_vcpu_srcu_read_unlock(vcpu);
-		vcpu_put(vcpu);
-		mutex_unlock(&vcpu->mutex);
-		break;
-	}
+	case KVM_GVM_SHM_ENABLE:
+	case KVM_DSM_IPI:
+	case KVM_DSM_X2APIC:
+	case KVM_DSM_APIC_BASE:
 	case KVM_DSM_ENABLE:
-		r = kvm_vm_ioctl_dsm(kvm, ioctl, arg);
-		if (!r)
+	case KVM_DSM_SET_TRANSPORT:
+	case KVM_DSM_MEMPIN:
+	case KVM_DSM_MEMCPY:
+	case KVM_GVM_DMA_TRY_PIN:
+	case KVM_GVM_DMA_COPY:
+		r = kvm_gvm_ioctl(kvm, ioctl, arg);
+		if (!r && (ioctl == KVM_DSM_ENABLE || ioctl == KVM_GVM_SHM_ENABLE))
 			gvm_inhibit_apicv(kvm);
 		break;
 	default:
-		r = kvm_vm_ioctl_dsm(kvm, ioctl, arg);
+		r = -ENOTTY;
 	}
 out:
 	return r;
@@ -7562,7 +7430,7 @@ static int vcpu_mmio_write(struct kvm_vcpu *vcpu, gpa_t addr, int len,
 		n = min(len, 8);
 		if (!(lapic_in_kernel(vcpu) &&
 		      !kvm_iodevice_write(vcpu, &vcpu->arch.apic->dev, addr, n, v))
-		    && gvm_irq_bus_write(vcpu, KVM_MMIO_BUS, addr, n, v))
+		    && kvm_gvm_irq_bus_write(vcpu, KVM_MMIO_BUS, addr, n, v))
 			break;
 		handled += n;
 		addr += n;
@@ -7583,7 +7451,7 @@ static int vcpu_mmio_read(struct kvm_vcpu *vcpu, gpa_t addr, int len, void *v)
 		if (!(lapic_in_kernel(vcpu) &&
 		      !kvm_iodevice_read(vcpu, &vcpu->arch.apic->dev,
 					 addr, n, v))
-		    && gvm_irq_bus_read(vcpu, KVM_MMIO_BUS, addr, n, v))
+		    && kvm_gvm_irq_bus_read(vcpu, KVM_MMIO_BUS, addr, n, v))
 			break;
 		trace_kvm_mmio(KVM_TRACE_MMIO_READ, n, addr, v);
 		handled += n;
@@ -7671,13 +7539,13 @@ static int kvm_read_guest_virt_helper(gva_t addr, void *val, unsigned int bytes,
 			return X86EMUL_PROPAGATE_FAULT;
 		
 		struct kvm_memory_slot *slot;
-		if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa >> PAGE_SHIFT, false) < 0) {
+		if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, gpa >> PAGE_SHIFT, false) < 0) {
 			r = X86EMUL_IO_NEEDED;
 			goto out;
 		}
 		ret = kvm_vcpu_read_guest_page(vcpu, gpa >> PAGE_SHIFT, data,
 					       offset, toread);
-		kvm_dsm_vcpu_release_page(vcpu, slot, gpa >> PAGE_SHIFT);
+		kvm_gvm_vcpu_release_page(vcpu, slot, gpa >> PAGE_SHIFT);
 		if (ret < 0) {
 			r = X86EMUL_IO_NEEDED;
 			goto out;
@@ -7715,11 +7583,11 @@ static int kvm_fetch_guest_virt(struct x86_emulate_ctxt *ctxt,
 	vcpu->stat.insn_fetch++;
 
 	struct kvm_memory_slot *slot;
-	if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa >> PAGE_SHIFT, false) < 0)
+	if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, gpa >> PAGE_SHIFT, false) < 0)
 		return X86EMUL_IO_NEEDED;
 	ret = kvm_vcpu_read_guest_page(vcpu, gpa >> PAGE_SHIFT, val,
 				       offset, bytes);
-	kvm_dsm_vcpu_release_page(vcpu, slot, gpa >> PAGE_SHIFT);
+	kvm_gvm_vcpu_release_page(vcpu, slot, gpa >> PAGE_SHIFT);
 	if (unlikely(ret < 0))
 		return X86EMUL_IO_NEEDED;
 
@@ -7776,15 +7644,15 @@ static int kvm_write_guest_virt_helper(gva_t addr, void *val, unsigned int bytes
 
 		if (gpa == INVALID_GPA)
 			return X86EMUL_PROPAGATE_FAULT;
-		if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gfn, true) < 0)
+		if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, gfn, true) < 0)
 			return X86EMUL_IO_NEEDED;
 		ret = kvm_vcpu_write_guest(vcpu, gpa, data, towrite);
 		if (ret < 0) {
 			r = X86EMUL_IO_NEEDED;
-			kvm_dsm_vcpu_release_page(vcpu, slot, gfn);
+			kvm_gvm_vcpu_release_page(vcpu, slot, gfn);
 			goto out;
 		}
-		kvm_dsm_vcpu_release_page(vcpu, slot, gfn);
+		kvm_gvm_vcpu_release_page(vcpu, slot, gfn);
 		bytes -= towrite;
 		data += towrite;
 		addr += towrite;
@@ -7902,10 +7770,10 @@ int emulator_write_phys(struct kvm_vcpu *vcpu, gpa_t gpa,
 {
 	int ret;
 	struct kvm_memslots *slots;
-	if (kvm_dsm_vcpu_acquire(vcpu, &slots, gpa, bytes, true) < 0)
+	if (kvm_gvm_vcpu_acquire(vcpu, &slots, gpa, bytes, true) < 0)
 		return 0;
 	ret = kvm_vcpu_write_guest(vcpu, gpa, val, bytes);
-	kvm_dsm_vcpu_release(vcpu, slots, gpa, bytes);
+	kvm_gvm_vcpu_release(vcpu, slots, gpa, bytes);
 	if (ret < 0)
 		return 0;
 	kvm_page_track_write(vcpu, gpa, val, bytes);
@@ -7941,10 +7809,10 @@ static int read_emulate(struct kvm_vcpu *vcpu, gpa_t gpa,
 {
 	int r;
 	struct kvm_memslots *slots;
-	if (kvm_dsm_vcpu_acquire(vcpu, &slots, gpa, bytes, false) < 0)
+	if (kvm_gvm_vcpu_acquire(vcpu, &slots, gpa, bytes, false) < 0)
 		return 0;
 	r = kvm_vcpu_read_guest(vcpu, gpa, val, bytes);
-	kvm_dsm_vcpu_release(vcpu, slots, gpa, bytes);
+	kvm_gvm_vcpu_release(vcpu, slots, gpa, bytes);
 	return !r;
 }
 
@@ -8179,7 +8047,7 @@ static int emulator_cmpxchg_emulated(struct x86_emulate_ctxt *ctxt,
 		goto emul_write;
 	}
 
-	if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa_to_gfn(gpa), true) < 0)
+	if (kvm_gvm_vcpu_acquire_page(vcpu, &slot, gpa_to_gfn(gpa), true) < 0)
 		return X86EMUL_CMPXCHG_FAILED;
 	hva += offset_in_page(gpa);
 
@@ -8199,7 +8067,7 @@ static int emulator_cmpxchg_emulated(struct x86_emulate_ctxt *ctxt,
 	default:
 		BUG();
 	}
-	kvm_dsm_vcpu_release_page(vcpu, slot, gpa_to_gfn(gpa));
+	kvm_gvm_vcpu_release_page(vcpu, slot, gpa_to_gfn(gpa));
 	if (r < 0)
 		return X86EMUL_UNHANDLEABLE;
 
@@ -8242,9 +8110,9 @@ static int emulator_pio_in_out(struct kvm_vcpu *vcpu, int size,
 	WARN_ON_ONCE(vcpu->arch.pio.count);
 	for (i = 0; i < count; i++) {
 		if (in)
-			r = gvm_irq_bus_read(vcpu, KVM_PIO_BUS, port, size, data);
+			r = kvm_gvm_irq_bus_read(vcpu, KVM_PIO_BUS, port, size, data);
 		else
-			r = gvm_irq_bus_write(vcpu, KVM_PIO_BUS, port, size, data);
+			r = kvm_gvm_irq_bus_write(vcpu, KVM_PIO_BUS, port, size, data);
 
 		if (r) {
 			if (i == 0)
@@ -11054,7 +10922,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 		if (kvm_check_request(KVM_REQ_UPDATE_CPU_DIRTY_LOGGING, vcpu))
 			static_call(kvm_x86_update_cpu_dirty_logging)(vcpu);
 		if (kvm_check_request(KVM_REQ_DSM_IRQ_FORWARD, vcpu)) {
-			int seq = atomic_inc_return(&kvm_exit_count);
 			vcpu->run->exit_reason = KVM_EXIT_DSM_SEND_IRQ;
 			vcpu->run->lapic_irq.id = vcpu->vcpu_id;
 			vcpu->run->lapic_irq.val = vcpu->arch.dsm_irq_forward_reg;
@@ -12868,7 +12735,6 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	mutex_init(&kvm->arch.apic_map_lock);
 	seqcount_raw_spinlock_init(&kvm->arch.pvclock_sc, &kvm->arch.tsc_write_lock);
 
-	mutex_init(&kvm->arch.dsm_lock);
 
 	kvm->arch.kvmclock_offset = -get_kvmclock_base_ns();
 
@@ -13008,8 +12874,7 @@ EXPORT_SYMBOL_GPL(__x86_set_memory_region);
 
 void kvm_arch_pre_destroy_vm(struct kvm *kvm)
 {
-	gvm_notify_stop(kvm);
-	gvm_irq_stop(kvm);
+	kvm_gvm_stop(kvm);
 	kvm_mmu_pre_destroy_vm(kvm);
 }
 
@@ -13039,10 +12904,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 	kfree(srcu_dereference_check(kvm->arch.pmu_event_filter, &kvm->srcu, 1));
 	kvm_mmu_uninit_vm(kvm);
 	kvm_page_track_cleanup(kvm);
-	gvm_notify_free(kvm);
-	gvm_irq_free(kvm);
-	kvm_gvm_shm_leave(kvm);
-	kvm_dsm_free(kvm);
+	kvm_gvm_destroy(kvm);
 	kvm_xen_destroy_vm(kvm);
 	kvm_hv_destroy_vm(kvm);
 }
@@ -13145,7 +13007,7 @@ static int kvm_alloc_memslot_metadata(struct kvm *kvm,
 
 	if (kvm_page_track_create_memslot(kvm, slot, npages))
 		goto out_free;
-	if (kvm_dsm_register_memslot_hva(kvm, slot, npages)) {
+	if (kvm_gvm_register_memslot_hva(kvm, slot, npages)) {
 		kvm_page_track_free_memslot(slot);
 		goto out_free;
 	}
@@ -13194,7 +13056,7 @@ int kvm_arch_prepare_memory_region(struct kvm *kvm,
 		if ((new->base_gfn + new->npages - 1) > kvm_mmu_max_gfn())
 			return -EINVAL;
 		int r = kvm_alloc_memslot_metadata(kvm, new);
-		kvm_dsm_add_memslot(kvm, new, mem->slot >> 16);
+		kvm_gvm_add_memslot(kvm, new, mem->slot >> 16);
 
 		return r;
 	}
@@ -13606,18 +13468,18 @@ static inline bool apf_pageready_slot_free(struct kvm_vcpu *vcpu)
 	u32 val;
 	struct kvm_memslots *slots;
 	int r;
-	r = kvm_dsm_vcpu_acquire(vcpu, &slots, vcpu->arch.apf.data.gpa+offset,
+	r = kvm_gvm_vcpu_acquire(vcpu, &slots, vcpu->arch.apf.data.gpa+offset,
 				sizeof(val), true);
 	if (r<0)
 		return false;
 
 	if (kvm_read_guest_offset_cached(vcpu->kvm, &vcpu->arch.apf.data,
 					 &val, offset, sizeof(val))) {
-		kvm_dsm_vcpu_release(vcpu, slots, vcpu->arch.apf.data.gpa+offset,
+		kvm_gvm_vcpu_release(vcpu, slots, vcpu->arch.apf.data.gpa+offset,
 				sizeof(val));
 		return false;
 	}
-	kvm_dsm_vcpu_release(vcpu, slots, vcpu->arch.apf.data.gpa+offset,
+	kvm_gvm_vcpu_release(vcpu, slots, vcpu->arch.apf.data.gpa+offset,
 				sizeof(val));
 	return !val;
 }

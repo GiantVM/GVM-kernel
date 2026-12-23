@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-#ifndef _LINUX_KVM_GVM_TYPES_H
-#define _LINUX_KVM_GVM_TYPES_H
-// #define KVM_DSMPF_DEBUG
-// #define KVM_DSM_DEBUG
+#ifndef KVM_GVM_TYPES_H
+#define KVM_GVM_TYPES_H
 
 
 #define IVY_KVM_DSM
@@ -72,11 +70,9 @@ struct kvm_dsm_info {
 #endif
 };
 
-#ifdef CONFIG_ARM64
-typedef struct hlist_head kvm_dsm_rmap_t;
-#else
-typedef struct kvm_rmap_head kvm_dsm_rmap_t;
-#endif
+typedef struct {
+	u64 value;
+} kvm_dsm_rmap_t;
 
 struct kvm_dsm_memory_slot {
 	hfn_t base_vfn;
@@ -99,5 +95,30 @@ struct kvm_dsm_memslots {
 	struct kvm_dsm_memory_slot memslots[SHRT_MAX];
 	atomic_t lru_slot;
 	int used_slots;
+};
+
+/* Allocated only for VMs bound to the provider. */
+struct kvm_gvm {
+	u32 dsm_transport;
+	const struct kvm_network_ops *dsm_network_ops;
+	struct kvm_dsm_memslots *dsm_hvaslots;
+	struct mutex dsm_lock;
+
+	struct mutex conn_init_lock;
+
+	struct task_struct *dsm_thread;
+	kconnection_t **dsm_conn_socks;
+	bool dsm_stopped;
+
+	u32 cluster_iplist_len;
+	char **cluster_iplist;
+#ifdef CONFIG_X86
+	struct gvm_notify *gvm_notify;
+#endif
+#ifdef KVM_DSM_PF_PROFILE
+	ulong total_dsm_pfs;
+	ulong total_tx_bytes;
+	ulong total_tx_latency; /* in us */
+#endif
 };
 #endif

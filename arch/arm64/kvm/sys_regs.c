@@ -13,6 +13,7 @@
 #include <linux/bsearch.h>
 #include <linux/cacheinfo.h>
 #include <linux/kvm_host.h>
+#include "gvm-ops.h"
 #include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/uaccess.h>
@@ -336,11 +337,7 @@ static bool access_gic_sgi(struct kvm_vcpu *vcpu,
 	}
 
 	if (vgic_v3_dispatch_sgi(vcpu, p->regval, g1)) {
-		vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
-			.kind = KVM_GVM_ARM_SGI, .source = vcpu->vcpu_id,
-			.value = p->regval, .flags = g1,
-		};
-		kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+		kvm_gvm_forward(vcpu, KVM_GVM_ARM_SGI, 0, 0, p->regval, g1);
 	}
 
 	return true;
@@ -3199,10 +3196,7 @@ int kvm_handle_sys_reg(struct kvm_vcpu *vcpu)
 	    params.Op0 == 1 && params.Op1 == 0 && params.CRn == 8) {
 		kvm_flush_remote_tlbs(vcpu->kvm);
 		if (params.CRm != 7 && params.CRm != 6) {
-			vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
-				.kind = KVM_GVM_ARM_TLBI, .source = vcpu->vcpu_id,
-			};
-			kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+			kvm_gvm_forward(vcpu, KVM_GVM_ARM_TLBI, 0, 0, 0, 0);
 		}
 		kvm_incr_pc(vcpu);
 		return 1;
