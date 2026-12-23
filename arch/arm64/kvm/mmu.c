@@ -22,6 +22,16 @@
 
 #include "trace.h"
 
+#include "dsm.h"
+
+/* The virt board places flash and per-vCPU PV time below RAM. */
+static bool kvm_dsm_memslot_is_ram(const struct kvm_memory_slot *slot)
+{
+	return slot && slot->id < KVM_USER_MEM_SLOTS &&
+	       !(slot->flags & KVM_MEMSLOT_INVALID) &&
+	       slot->base_gfn >= (SZ_1G >> PAGE_SHIFT);
+}
+
 static struct kvm_pgtable *hyp_pgtable;
 static DEFINE_MUTEX(kvm_hyp_pgd_mutex);
 
@@ -1411,6 +1421,10 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	long vma_pagesize, fault_granule;
 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
 	struct kvm_pgtable *pgt;
+	bool dsm_enabled = READ_ONCE(kvm->arch.dsm_enabled) &&
+			   kvm_dsm_memslot_is_ram(memslot);
+	bool dsm_acquired = false;
+	int dsm_access;
 
 	fault_granule = 1UL << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level);
 	write_fault = kvm_is_write_fault(vcpu);
@@ -1452,7 +1466,8 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	 * logging_active is guaranteed to never be true for VM_PFNMAP
 	 * memslots.
 	 */
-	if (logging_active) {
+	if (logging_active || dsm_enabled) {
+		/* DSM tracks guest memory at 4K gfn granularity. */
 		force_pte = true;
 		vma_shift = PAGE_SHIFT;
 	} else {
@@ -1504,14 +1519,24 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	mmu_seq = vcpu->kvm->mmu_invalidate_seq;
 	mmap_read_unlock(current->mm);
 
+	if (dsm_enabled) {
+		dsm_access = kvm_dsm_vcpu_acquire_page(vcpu, &memslot, gfn, write_fault);
+		if (dsm_access < 0)
+			return dsm_access;
+		dsm_acquired = true;
+	}
+
 	pfn = __gfn_to_pfn_memslot(memslot, gfn, false, false, NULL,
 				   write_fault, &writable, NULL);
 	if (pfn == KVM_PFN_ERR_HWPOISON) {
 		kvm_send_hwpoison_signal(hva, vma_shift);
-		return 0;
+		ret = 0;
+		goto out_dsm_release;
 	}
-	if (is_error_noslot_pfn(pfn))
-		return -EFAULT;
+	if (is_error_noslot_pfn(pfn)) {
+		ret = -EFAULT;
+		goto out_dsm_release;
+	}
 
 	if (kvm_is_device_pfn(pfn)) {
 		/*
@@ -1533,10 +1558,15 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 		writable = false;
 	}
 
-	if (exec_fault && device)
-		return -ENOEXEC;
+	if (exec_fault && device) {
+		ret = -ENOEXEC;
+		goto out_dsm_release;
+	}
 
-	read_lock(&kvm->mmu_lock);
+	if (dsm_enabled)
+		write_lock(&kvm->mmu_lock);
+	else
+		read_lock(&kvm->mmu_lock);
 	pgt = vcpu->arch.hw_mmu->pgt;
 	if (mmu_invalidate_retry(kvm, mmu_seq))
 		goto out_unlock;
@@ -1581,6 +1611,9 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	else if (cpus_have_const_cap(ARM64_HAS_CACHE_DIC))
 		prot |= KVM_PGTABLE_PROT_X;
 
+	if (dsm_enabled && !device)
+		prot &= dsm_access | KVM_PGTABLE_PROT_X;
+
 	/*
 	 * Under the premise of getting a FSC_PERM fault, we just need to relax
 	 * permissions only if vma_pagesize equals fault_granule. Otherwise,
@@ -1595,15 +1628,21 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 					     KVM_PGTABLE_WALK_HANDLE_FAULT |
 					     KVM_PGTABLE_WALK_SHARED);
 
-	/* Mark the page dirty only if the fault is handled successfully */
-	if (writable && !ret) {
+	/* Mark the page dirty only if the installed mapping is writable. */
+	if ((prot & KVM_PGTABLE_PROT_W) && !ret) {
 		kvm_set_pfn_dirty(pfn);
 		mark_page_dirty_in_slot(kvm, memslot, gfn);
 	}
 
 out_unlock:
-	read_unlock(&kvm->mmu_lock);
+	if (dsm_enabled)
+		write_unlock(&kvm->mmu_lock);
+	else
+		read_unlock(&kvm->mmu_lock);
 	kvm_release_pfn_clean(pfn);
+out_dsm_release:
+	if (dsm_acquired)
+		kvm_dsm_vcpu_release_page(vcpu, memslot, gfn);
 	return ret != -EAGAIN ? ret : 0;
 }
 
@@ -1659,7 +1698,7 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 
 		/* Falls between the IPA range and the PARange? */
 		if (fault_ipa >= BIT_ULL(vcpu->arch.hw_mmu->pgt->ia_bits)) {
-			fault_ipa |= kvm_vcpu_get_hfar(vcpu) & GENMASK(11, 0);
+			fault_ipa |= kvm_vcpu_get_hfar(vcpu) & ((1 << 12) - 1);
 
 			if (is_iabt)
 				kvm_inject_pabt(vcpu, fault_ipa);
@@ -1967,6 +2006,32 @@ void kvm_arch_commit_memory_region(struct kvm *kvm,
 				   enum kvm_mr_change change)
 {
 	bool log_dirty_pages = new && new->flags & KVM_MEM_LOG_DIRTY_PAGES;
+	int ret;
+
+	if (kvm->arch.dsm_enabled) {
+		if ((change == KVM_MR_DELETE || change == KVM_MR_MOVE) &&
+		    kvm_dsm_memslot_is_ram(old))
+			kvm_dsm_remove_memslot(kvm, old);
+
+		if ((change == KVM_MR_CREATE || change == KVM_MR_MOVE) && new &&
+		    kvm_dsm_memslot_is_ram(new)) {
+			ret = kvm_dsm_register_memslot_hva(kvm,
+					(struct kvm_memory_slot *)new,
+					new->npages);
+			if (ret)
+				printk(KERN_ERR "GVM DSM memslot commit: register hva failed node=%u id=%d ret=%d\n",
+				       READ_ONCE(kvm->arch.dsm_id), new->id, ret);
+			else {
+				ret = kvm_dsm_add_memslot(kvm,
+						(struct kvm_memory_slot *)new,
+						0);
+				if (ret)
+					printk(KERN_ERR "GVM DSM memslot commit: add memslot failed node=%u id=%d ret=%d\n",
+					       READ_ONCE(kvm->arch.dsm_id),
+					       new->id, ret);
+			}
+		}
+	}
 
 	/*
 	 * At this point memslot has been committed and there is an
@@ -2156,4 +2221,273 @@ void kvm_toggle_cache(struct kvm_vcpu *vcpu, bool was_enabled)
 		*vcpu_hcr(vcpu) &= ~HCR_TVM;
 
 	trace_kvm_toggle_cache(*vcpu_pc(vcpu), was_enabled, now_enabled);
+}
+
+struct kvm_dsm_rmap_entry {
+	gfn_t gfn;
+	struct hlist_node node;
+};
+
+static struct hlist_head *kvm_dsm_rmap_head(struct kvm_dsm_memory_slot *slot,
+					    bool backup, hfn_t vfn)
+{
+	unsigned long idx;
+
+	if (!slot || vfn < slot->base_vfn ||
+	    vfn >= slot->base_vfn + slot->npages)
+		return NULL;
+
+	idx = vfn - slot->base_vfn;
+	if (backup && !slot->backup_rmap)
+		return NULL;
+	if (!backup && !slot->rmap)
+		return NULL;
+
+	return backup ? &slot->backup_rmap[idx] : &slot->rmap[idx];
+}
+
+static gfn_t kvm_dsm_decode_gfn(gfn_t encoded, bool *is_smm)
+{
+	if (is_smm)
+		*is_smm = !!(encoded & GFN_SMM_MASK);
+
+	return (encoded & ~(GFN_PRESENT_MASK | GFN_SMM_MASK)) >> 1;
+}
+
+static int kvm_dsm_gfn_list_add(gfn_t gfn, struct hlist_head *head)
+{
+	struct kvm_dsm_rmap_entry *entry;
+
+	hlist_for_each_entry(entry, head, node) {
+		if (entry->gfn == gfn)
+			return 0;
+	}
+
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+
+	entry->gfn = gfn;
+	hlist_add_head(&entry->node, head);
+	return 0;
+}
+
+static void kvm_dsm_gfn_list_remove(gfn_t gfn, struct hlist_head *head)
+{
+	struct kvm_dsm_rmap_entry *entry;
+	struct hlist_node *tmp;
+
+	hlist_for_each_entry_safe(entry, tmp, head, node) {
+		if (entry->gfn != gfn)
+			continue;
+
+		hlist_del(&entry->node);
+		kvfree(entry);
+		return;
+	}
+}
+
+int kvm_dsm_rmap_add(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
+		     bool backup, gfn_t gfn, hfn_t vfn, unsigned long npages)
+{
+	struct hlist_head *head;
+	unsigned long i;
+	int ret = 0;
+
+	if (!slot || !slot->rmap_lock)
+		return -EINVAL;
+
+	mutex_lock(slot->rmap_lock);
+	for (i = 0; i < npages; i++, gfn += 2, vfn++) {
+		head = kvm_dsm_rmap_head(slot, backup, vfn);
+		if (!head) {
+			ret = -EINVAL;
+			break;
+		}
+
+		ret = kvm_dsm_gfn_list_add(gfn, head);
+		if (ret)
+			break;
+	}
+
+	if (!ret)
+		goto out;
+
+	while (i--) {
+		gfn -= 2;
+		vfn--;
+		head = kvm_dsm_rmap_head(slot, backup, vfn);
+		if (head)
+			kvm_dsm_gfn_list_remove(gfn, head);
+	}
+
+out:
+	mutex_unlock(slot->rmap_lock);
+	return ret;
+}
+
+void kvm_dsm_rmap_remove(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
+			 bool backup, gfn_t gfn, hfn_t vfn,
+			 unsigned long npages)
+{
+	struct hlist_head *head;
+	unsigned long i;
+
+	if (!slot || !slot->rmap_lock)
+		return;
+
+	mutex_lock(slot->rmap_lock);
+	for (i = 0; i < npages; i++, gfn += 2, vfn++) {
+		head = kvm_dsm_rmap_head(slot, backup, vfn);
+		if (head)
+			kvm_dsm_gfn_list_remove(gfn, head);
+	}
+	mutex_unlock(slot->rmap_lock);
+}
+
+void kvm_dsm_free_rmap(struct kvm *kvm, struct kvm_dsm_memory_slot *slot)
+{
+	struct kvm_dsm_rmap_entry *entry;
+	struct hlist_node *tmp;
+	unsigned long i;
+
+	if (!slot || (!slot->rmap && !slot->backup_rmap))
+		return;
+
+	for (i = 0; i < slot->npages; i++) {
+		if (slot->rmap) {
+			hlist_for_each_entry_safe(entry, tmp, &slot->rmap[i], node) {
+				hlist_del(&entry->node);
+				kvfree(entry);
+			}
+		}
+
+		if (slot->backup_rmap) {
+			hlist_for_each_entry_safe(entry, tmp,
+						  &slot->backup_rmap[i], node) {
+				hlist_del(&entry->node);
+				kvfree(entry);
+			}
+		}
+	}
+
+}
+
+/*
+ * Return gfns mapped to given vfn.
+ * @backup: Which rmap should be used.
+ * @is_smm: Whether returned gfn is in SMM mode. It can be NULL.
+ * @iter_idx: Iteration index. If it's NULL, this function return the first
+ * (should better be treated as a random one) gfn.
+ * If you want to traverse the whole gfn list, you can use the following code:
+ * int iter_idx = 0;
+ * while (iter_idx >= 0) {
+ *     gfn = __kvm_dsm_vfn_to_gfn(slot, vfn, NULL, &iter_idx);
+ *     // do something with gfn
+ * }
+ * @return ~0 on not found
+ */
+gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup,
+			   hfn_t vfn, bool *is_smm, int *iter_idx,
+			   struct kvm_memory_slot *memslot)
+{
+	struct kvm_dsm_rmap_entry *entry;
+	struct hlist_head *head;
+	gfn_t gfn = ~0ULL;
+	int count = 0;
+
+	head = kvm_dsm_rmap_head(slot, backup, vfn);
+	if (!head)
+		goto fallback;
+
+	mutex_lock(slot->rmap_lock);
+	hlist_for_each_entry(entry, head, node) {
+		if (!iter_idx || count++ == *iter_idx) {
+			gfn = kvm_dsm_decode_gfn(entry->gfn, is_smm);
+			if (iter_idx)
+				*iter_idx = count;
+			goto out_unlock;
+		}
+	}
+
+	if (iter_idx)
+		*iter_idx = -1;
+out_unlock:
+	mutex_unlock(slot->rmap_lock);
+
+	if (gfn != ~0ULL)
+		return gfn;
+
+fallback:
+	if (memslot)
+		return vfn - slot->base_vfn + memslot->base_gfn;
+	return ~0ULL;
+}
+
+void kvm_dsm_apply_access_right(struct kvm *kvm,
+		struct kvm_dsm_memory_slot *slot, hfn_t vfn, unsigned long dsm_access)
+{
+	struct kvm_dsm_rmap_entry *entry;
+	struct kvm_memslots *memslots;
+	struct kvm_memory_slot *target_slot;
+	struct hlist_head *head;
+
+	dsm_debug_v("kvm[%d] set vfn[%llu] to dsm_access[%lu]", kvm->arch.dsm_id,
+			vfn, dsm_access);
+	/*
+	 * This should rarely race since we almost always do the memslot
+	 * manipulation at the initialization stage and never modify them
+	 * afterwards. The most likely cause of race would be concurrent accesses
+	 * to a dual-port MMIO device.
+	 */
+	head = kvm_dsm_rmap_head(slot, false, vfn);
+	if (!head) {
+		printk_ratelimited(KERN_ERR "GVM DSM apply_access: node=%u vfn=0x%llx access=0x%lx no_rmap_head base_vfn=0x%llx npages=%lu\n",
+				   READ_ONCE(kvm->arch.dsm_id),
+				   (unsigned long long)vfn, dsm_access,
+				   (unsigned long long)slot->base_vfn,
+				   slot->npages);
+		return;
+	}
+
+	mutex_lock(slot->rmap_lock);
+	write_lock(&kvm->mmu_lock);
+
+	hlist_for_each_entry(entry, head, node) {
+		bool is_smm = false;
+		gfn_t gfn = kvm_dsm_decode_gfn(entry->gfn, &is_smm);
+		u64 ipa = (u64)gfn << PAGE_SHIFT;
+		int ret;
+
+		memslots = __kvm_memslots(kvm, is_smm);
+		target_slot = __gfn_to_memslot(memslots, gfn);
+		if (!target_slot || target_slot->flags & KVM_MEMSLOT_INVALID)
+			continue;
+		if (gfn_to_hvaslot(kvm, target_slot, gfn) != slot ||
+		    __gfn_to_vfn_memslot(target_slot, gfn) != vfn)
+			continue;
+
+		/*
+		 * Drop the leaf on invalidation. Leaving a valid no-access PTE
+		 * turns a stage-1 table walk into a permission fault, which KVM
+		 * treats as an AF/DB write. Unmapping preserves the normal read
+		 * fault followed by a write fault only for a real update.
+		 */
+		if (dsm_access == DSM_INVALID || dsm_access == DSM_MODIFIED) {
+			ret = kvm_pgtable_stage2_unmap(kvm->arch.mmu.pgt, ipa,
+						       PAGE_SIZE);
+		} else if (dsm_access == DSM_SHARED) {
+			ret = kvm_pgtable_stage2_wrprotect(kvm->arch.mmu.pgt, ipa,
+							   PAGE_SIZE);
+			if (!ret)
+				kvm_call_hyp(__kvm_tlb_flush_vmid_ipa,
+					     &kvm->arch.mmu, ipa, 0);
+		} else {
+			continue;
+		}
+		WARN_ON_ONCE(ret);
+	}
+
+	write_unlock(&kvm->mmu_lock);
+	mutex_unlock(slot->rmap_lock);
 }

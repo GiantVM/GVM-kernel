@@ -1075,6 +1075,13 @@ static int dispatch_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev,
 		break;
 	case IODEV_DIST:
 		region->write(vcpu, addr, len, data);
+		if (READ_ONCE(vcpu->kvm->arch.local_cpu_num)) {
+			vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
+				.kind = KVM_GVM_ARM_DIST, .source = vcpu->vcpu_id,
+				.address = addr, .flags = len, .value = data,
+			};
+			kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+		}
 		break;
 	case IODEV_REDIST:
 		region->write(iodev->redist_vcpu, addr, len, data);
@@ -1115,4 +1122,21 @@ int vgic_register_dist_iodev(struct kvm *kvm, gpa_t dist_base_address,
 
 	return kvm_io_bus_register_dev(kvm, KVM_MMIO_BUS, dist_base_address,
 				       len, &io_device->dev);
+}
+
+int kvm_dsm_vgic_mmio_write(struct kvm *kvm, gpa_t addr, int len, unsigned long data)
+{
+	struct kvm_vcpu *vcpu = kvm_get_vcpu(kvm, 0);
+	struct vgic_io_device *iodev = &kvm->arch.vgic.dist_iodev;
+	const struct vgic_register_region *region;
+
+	if (!vcpu || !iodev->regions || (len != 1 && len != 4 && len != 8))
+		return -EINVAL;
+
+	region = vgic_get_mmio_region(vcpu, iodev, addr, len);
+	if (!region)
+		return -EINVAL;
+
+	region->write(vcpu, addr, len, data);
+	return 0;
 }

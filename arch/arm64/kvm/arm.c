@@ -44,6 +44,8 @@
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_pmu.h>
 #include <kvm/arm_psci.h>
+#include "vgic/vgic.h"
+#include "dsm.h"
 
 static enum kvm_mode kvm_mode = KVM_MODE_DEFAULT;
 
@@ -147,6 +149,8 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	mutex_unlock(&kvm->lock);
 #endif
 
+	mutex_init(&kvm->arch.dsm_lock);
+
 	ret = kvm_share_hyp(kvm, kvm + 1);
 	if (ret)
 		return ret;
@@ -190,6 +194,10 @@ vm_fault_t kvm_arch_vcpu_fault(struct kvm_vcpu *vcpu, struct vm_fault *vmf)
 	return VM_FAULT_SIGBUS;
 }
 
+void kvm_arch_mmu_notifier_release(struct kvm *kvm)
+{
+	kvm_dsm_stop(kvm);
+}
 
 /**
  * kvm_arch_destroy_vm - destroy the VM data structure
@@ -206,6 +214,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 		pkvm_destroy_hyp_vm(kvm);
 
 	kvm_destroy_vcpus(kvm);
+	kvm_dsm_free(kvm);
 
 	kvm_unshare_hyp(kvm, kvm + 1);
 
@@ -242,6 +251,13 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_COUNTER_OFFSET:
 		r = 1;
 		break;
+	case KVM_CAP_GVM_TRANSPORTS:
+	case KVM_CAP_GVM_DMA:
+	case KVM_CAP_ARM_DSM:
+		if (PAGE_SIZE != KVM_DSM_PGSIZE || is_protected_kvm_enabled())
+			return 0;
+		return ext == KVM_CAP_GVM_TRANSPORTS ? kvm_dsm_transports() :
+						       !!kvm_dsm_transports();
 	case KVM_CAP_SET_GUEST_DEBUG2:
 		return KVM_GUESTDBG_VALID_MASK;
 	case KVM_CAP_ARM_SET_DEVICE_ADDR:
@@ -777,6 +793,11 @@ static int kvm_vcpu_suspend(struct kvm_vcpu *vcpu)
 static int check_vcpu_requests(struct kvm_vcpu *vcpu)
 {
 	if (kvm_request_pending(vcpu)) {
+		if (kvm_check_request(KVM_REQ_GVM_FORWARD, vcpu)) {
+			vcpu->run->exit_reason = KVM_EXIT_DSM_SEND_IRQ;
+			vcpu->run->gvm_arm = vcpu->arch.gvm_event;
+			return 0;
+		}
 		if (kvm_check_request(KVM_REQ_SLEEP, vcpu))
 			kvm_vcpu_sleep(vcpu);
 
@@ -1570,6 +1591,42 @@ static int kvm_vm_set_attr(struct kvm *kvm, struct kvm_device_attr *attr)
 	}
 }
 
+static int gvm_arm_inject(struct kvm *kvm, void __user *argp)
+{
+	struct kvm_gvm_arm_event e;
+	struct kvm_vcpu *vcpu;
+
+	if (!kvm->arch.local_cpu_num || !irqchip_in_kernel(kvm))
+		return -EINVAL;
+	if (copy_from_user(&e, argp, sizeof(e)))
+		return -EFAULT;
+	vcpu = kvm_get_vcpu_by_id(kvm, e.source);
+	if (!vcpu)
+		return -EINVAL;
+
+	switch (e.kind) {
+	case KVM_GVM_ARM_SGI:
+		vgic_v3_dispatch_sgi(vcpu, e.value, e.flags);
+		return 0;
+	case KVM_GVM_ARM_CPU_ON:
+		vcpu = kvm_get_vcpu_by_id(kvm, e.target);
+		if (!vcpu || !gvm_cpu_local(&kvm->arch, e.target))
+			return -EINVAL;
+		return kvm_psci_start_cpu(vcpu, e.address, e.value, e.flags);
+	case KVM_GVM_ARM_DIST:
+		return kvm_dsm_vgic_mmio_write(kvm, e.address, e.flags, e.value);
+	case KVM_GVM_ARM_SPI:
+		if (e.target < VGIC_NR_PRIVATE_IRQS)
+			return -EINVAL;
+		return kvm_vgic_inject_irq(kvm, 0, e.target, !!e.value, NULL);
+	case KVM_GVM_ARM_TLBI:
+		kvm_flush_remote_tlbs(kvm);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
 	struct kvm *kvm = filp->private_data;
@@ -1577,6 +1634,33 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	struct kvm_device_attr attr;
 
 	switch (ioctl) {
+	case KVM_DSM_ENABLE:
+	case KVM_DSM_SET_TRANSPORT:
+	case KVM_DSM_MEMPIN:
+	case KVM_DSM_MEMCPY:
+	case KVM_GVM_DMA_TRY_PIN:
+	case KVM_GVM_DMA_COPY:
+		if (PAGE_SIZE != KVM_DSM_PGSIZE || is_protected_kvm_enabled())
+			return -EOPNOTSUPP;
+		return kvm_vm_ioctl_dsm(kvm, ioctl, arg);
+	case KVM_GVM_ARM_INJECT:
+		return gvm_arm_inject(kvm, argp);
+	case KVM_GVM_ARM_LOCAL_CPUS: {
+		u32 count;
+		int ret = -EINVAL;
+
+		if (get_user(count, (u32 __user *)argp))
+			return -EFAULT;
+		mutex_lock(&kvm->lock);
+		if (kvm->arch.dsm_enabled && !kvm->created_vcpus &&
+		    !kvm->arch.local_cpu_num && count &&
+		    count <= KVM_MAX_VCPUS / kvm->arch.cluster_iplist_len) {
+			kvm->arch.local_cpu_num = count;
+			ret = 0;
+		}
+		mutex_unlock(&kvm->lock);
+		return ret;
+	}
 	case KVM_CREATE_IRQCHIP: {
 		int ret;
 		if (!vgic_present)

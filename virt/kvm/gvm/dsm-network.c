@@ -113,3 +113,14 @@ const struct kvm_network_ops *kvm_dsm_network_ops(u32 method)
 	default: return NULL;
 	}
 }
+
+u32 kvm_dsm_transports(void)
+{
+	u32 caps = 0;
+
+	if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_TCP))
+		caps |= KVM_GVM_CAP_TCP;
+	if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA))
+		caps |= KVM_GVM_CAP_RDMA;
+	return caps;
+}

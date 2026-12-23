@@ -16,15 +16,21 @@
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
 #include "dsm.h"
+#ifdef CONFIG_ARM64
+#define is_smm(vcpu) false
+#define kvm_gvm_active(kvm) READ_ONCE((kvm)->arch.dsm_enabled)
+#endif
+#ifdef CONFIG_X86
 #include "mmu.h"
-#include "ioapic.h"
 #include "gvm-shm.h"
-#include "gvm-irq.h"
+#endif
 
 #include <linux/kthread.h>
 #include <linux/moduleparam.h>
 #include <linux/mmu_context.h>
+#ifdef CONFIG_X86
 #include "smm.h"
+#endif
 
 #ifdef KVM_DSM_DEBUG
 bool kvm_dsm_dbg_verbose = 0;
@@ -601,11 +607,14 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	int i;
 	char **user_cluster_iplist;
 
-	if (params->dsm_id >= DSM_MAX_INSTANCES)
+	if (!params->cluster_iplist_len || params->cluster_iplist_len > DSM_MAX_INSTANCES ||
+	    params->dsm_id >= params->cluster_iplist_len)
 		return -EINVAL;
 
+#ifdef CONFIG_X86
 	if (READ_ONCE(kvm->arch.gvm_shm))
 		return -EBUSY;
+#endif
 	if (kvm->arch.dsm_enabled)
 		return ret;
 
@@ -631,15 +640,21 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		ret = -ENOMEM;
 		goto out_free_cluster_iplist;
 	}
-	WARN_ON(copy_from_user(user_cluster_iplist, params->cluster_iplist, sizeof(void *) *
-			params->cluster_iplist_len) != 0);
+	if (copy_from_user(user_cluster_iplist, params->cluster_iplist,
+			   sizeof(void *) * params->cluster_iplist_len)) {
+		ret = -EFAULT;
+		goto out_free_cluster_iplist;
+	}
 	for (i = 0; i < params->cluster_iplist_len; i++) {
 		kvm->arch.cluster_iplist[i] = (char *)kmalloc(20, GFP_KERNEL);
 		if (!kvm->arch.cluster_iplist[i]) {
 			ret = -ENOMEM;
 			goto out_free_cluster_iplist;
 		}
-		if (strncpy_from_user(kvm->arch.cluster_iplist[i], user_cluster_iplist[i], 20) == 20) {
+		ret = strncpy_from_user(kvm->arch.cluster_iplist[i], user_cluster_iplist[i], 20);
+		if (ret < 0)
+			goto out_free_cluster_iplist;
+		if (ret == 20) {
 			ret = -EINVAL;
 			goto out_free_cluster_iplist;
 		}
@@ -658,6 +673,7 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	}
 
 	/* Ordinary VMs and SHM sessions need no DSM page directory. */
+	ret = 0;
 	kvm->arch.dsm_hvaslots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
 	if (!kvm->arch.dsm_hvaslots) {
 		ret = -ENOMEM;
@@ -707,26 +723,32 @@ out_free_cluster_iplist:
 	return ret;
 }
 
-void kvm_dsm_free(struct kvm *kvm)
+void kvm_dsm_stop(struct kvm *kvm)
 {
-	int ret, i;
-	struct kvm_dsm_memslots *slots;
+	struct task_struct *thread = xchg(&kvm->arch.dsm_thread, NULL);
+	int ret;
 
-	if (kvm->arch.dsm_enabled && kvm->arch.dsm_thread != NULL) {
+	if (thread) {
 		printk(KERN_INFO "kvm-dsm: node-%d stopping dsm server\n", kvm->arch.dsm_id);
 		WRITE_ONCE(kvm->arch.dsm_stopped, true);
 		smp_mb();
-		send_sig(SIGKILL, kvm->arch.dsm_thread, 1);
-		ret = kthread_stop(kvm->arch.dsm_thread);
+		send_sig(SIGKILL, thread, 1);
+		ret = kthread_stop(thread);
 		if (ret < 0) {
 			printk(KERN_ERR "%s: node-%d dsm root server exited with %d\n",
 					__func__, kvm->arch.dsm_id, ret);
 		}
 	}
 
-	kvm_gvm_shm_leave(kvm);
+}
 
-	if (kvm->arch.dsm_enabled && kvm->arch.dsm_thread != NULL) {
+void kvm_dsm_free(struct kvm *kvm)
+{
+	struct kvm_dsm_memslots *slots;
+	int i;
+
+	kvm_dsm_stop(kvm);
+	if (kvm->arch.dsm_enabled) {
 		for (i = 0; i < kvm->arch.cluster_iplist_len; i ++)
 			kfree(kvm->arch.cluster_iplist[i]);
 		kfree(kvm->arch.cluster_iplist);
@@ -1020,19 +1042,6 @@ static int dma_copy_range(struct kvm *kvm, const struct kvm_dsm_memcpy *copy)
 	return 0;
 }
 
-
-extern int exit_flag;
-
-/*
- * The VMX PID table includes parked vCPU replicas. Hardware IPI delivery
- * would post to the replica, bypassing the distributed ICR interception.
- * Inhibit per VM before the first KVM_RUN, including same-host SHM.
- */
-static void gvm_inhibit_apicv(struct kvm *kvm)
-{
-	kvm_set_apicv_inhibit(kvm, APICV_INHIBIT_REASON_DISABLE);
-}
-
 long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 				  unsigned long arg)
 {
@@ -1040,91 +1049,6 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 	int r;
 
 	switch (ioctl) {
-	case KVM_GVM_IRQ_RDMA_LINKS:
-	case KVM_GVM_IRQ_LINKS:
-		mutex_lock(&kvm->arch.dsm_lock);
-		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
-		mutex_unlock(&kvm->arch.dsm_lock);
-		return r;
-	case KVM_GVM_SHM_ENABLE: {
-		struct kvm_gvm_shm p;
-
-		if (copy_from_user(&p, argp, sizeof(p)))
-			return -EFAULT;
-		mutex_lock(&kvm->arch.dsm_lock);
-		r = kvm_gvm_shm_enable(kvm, &p);
-		if (!r)
-			gvm_inhibit_apicv(kvm);
-		mutex_unlock(&kvm->arch.dsm_lock);
-		return r;
-	}
-	case KVM_DSM_IPI : {
-		struct kvm_dipi_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-	
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		exit_flag = 1;
-		kvm_lapic_reg_write_remote(vcpu->arch.apic, params.val, params.val2,params.dest_id);
-		exit_flag = 0;
-		break;
-	}
-	case KVM_DSM_X2APIC : {
-		struct kvm_x2apic_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		kvm_x2apic_icr_write(vcpu->arch.apic, params.data);
-		break;
-	}
-	case KVM_DSM_APIC_BASE: {
-		struct kvm_apic_base_params params;
-		struct kvm_vcpu *vcpu = NULL;
-		r = -EFAULT;
-		if (copy_from_user(&params, argp, sizeof(params)))
-			goto out;
-		
-		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
-		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
-		r = -EINVAL;
-		if (!vcpu || !vcpu->arch.apic)
-			goto out;
-		r = 0;
-		struct msr_data msr_info =
-		{
-			.host_initiated = params.host,
-			.index = params.index,
-			.data = params.data,
-		};
-		
-		/* APIC mode changes touch VMCS state. This VM ioctl runs on
-		 * a forwarding thread, outside the normal vCPU ioctl context. */
-		r = mutex_lock_killable(&vcpu->mutex);
-		if (r)
-			goto out;
-		vcpu_load(vcpu);
-		kvm_vcpu_srcu_read_lock(vcpu);
-		r = kvm_set_apic_base(vcpu, &msr_info) ? -EINVAL : 0;
-		kvm_vcpu_srcu_read_unlock(vcpu);
-		vcpu_put(vcpu);
-		mutex_unlock(&vcpu->mutex);
-		break;
-	}
 	case KVM_DSM_SET_TRANSPORT: {
 		u32 method;
 		if (copy_from_user(&method, argp, sizeof(method))) {
@@ -1157,8 +1081,6 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 
 		mutex_lock(&kvm->arch.dsm_lock);
 		r = kvm_dsm_init(kvm, &params);
-		if (!r)
-			gvm_inhibit_apicv(kvm);
 		mutex_unlock(&kvm->arch.dsm_lock);
 		return r;
 	}

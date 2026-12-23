@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(srctree)/virt/kvm/gvm
+
+# Per-VM opt-in. Build the available backends with KVM, never link a
+# built-in KVM against a modular InfiniBand core.
+kvm-y += $(KVM)/gvm/dsm.o $(KVM)/gvm/dsm-util.o $(KVM)/gvm/dsm-network.o $(KVM)/gvm/ivy.o
+kvm-$(CONFIG_INET) += $(KVM)/gvm/ktcp.o
+ifneq ($(filter y $(CONFIG_KVM),$(CONFIG_INFINIBAND)),)
+ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)
+ccflags-y += -DGVM_HAVE_RDMA
+kvm-y += $(KVM)/gvm/krdma.o
+ifeq ($(SRCARCH),x86)
+kvm-y += gvm-irq-rdma.o
+endif
+endif
+endif

@@ -1073,7 +1073,7 @@ static int match_mpidr(u64 sgi_aff, u16 sgi_cpu_mask, struct kvm_vcpu *vcpu)
  * check for matching ones. If this bit is set, we signal all, but not the
  * calling VCPU.
  */
-void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1)
+bool vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1)
 {
 	struct kvm *kvm = vcpu->kvm;
 	struct kvm_vcpu *c_vcpu;
@@ -1081,7 +1081,7 @@ void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1)
 	u64 mpidr;
 	int sgi;
 	int vcpu_id = vcpu->vcpu_id;
-	bool broadcast;
+	bool broadcast, remote = false;
 	unsigned long c, flags;
 
 	sgi = (reg & ICC_SGI1R_SGI_ID_MASK) >> ICC_SGI1R_SGI_ID_SHIFT;
@@ -1119,6 +1119,11 @@ void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1)
 			target_cpus &= ~BIT(level0);
 		}
 
+		if (!gvm_cpu_local(&kvm->arch, c_vcpu->vcpu_id)) {
+			remote = true;
+			continue;
+		}
+
 		irq = vgic_get_irq(vcpu->kvm, c_vcpu, sgi);
 
 		raw_spin_lock_irqsave(&irq->irq_lock, flags);
@@ -1147,6 +1152,7 @@ void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1)
 
 		vgic_put_irq(vcpu->kvm, irq);
 	}
+	return remote;
 }
 
 int vgic_v3_dist_uaccess(struct kvm_vcpu *vcpu, bool is_write,

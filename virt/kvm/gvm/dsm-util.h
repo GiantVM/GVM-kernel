@@ -60,9 +60,16 @@ extern bool kvm_dsm_dbg_verbose;
 #endif
 
 
+#ifdef CONFIG_ARM64
+#include <asm/kvm_pgtable.h>
+#define ACC_EXEC_MASK KVM_PGTABLE_PROT_X
+#define ACC_WRITE_MASK KVM_PGTABLE_PROT_W
+#define ACC_USER_MASK KVM_PGTABLE_PROT_R
+#else
 #define ACC_EXEC_MASK    1
 #define ACC_WRITE_MASK   PT_WRITABLE_MASK
 #define ACC_USER_MASK    PT_USER_MASK
+#endif
 #define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
 
 #define DSM_DMA_MAX SZ_64K
@@ -84,6 +91,7 @@ struct kvm_network_ops {
 };
 
 const struct kvm_network_ops *kvm_dsm_network_ops(u32 method);
+u32 kvm_dsm_transports(void);
 
 struct dsm_address {
 	const char *host;
@@ -361,5 +369,7 @@ void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 		hfn_t vfn, bool write, int resp_len);
 void kvm_dsm_report_profile(struct kvm *kvm);
 #endif
+
+
 
 #endif /* ARCH_X86_KVM_DSM_UTIL_H */

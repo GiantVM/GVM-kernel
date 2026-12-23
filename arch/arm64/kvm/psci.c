@@ -57,30 +57,15 @@ static inline bool kvm_psci_valid_affinity(struct kvm_vcpu *vcpu,
 	return !(affinity & ~MPIDR_HWID_BITMASK);
 }
 
-static unsigned long kvm_psci_vcpu_on(struct kvm_vcpu *source_vcpu)
+int kvm_psci_start_cpu(struct kvm_vcpu *vcpu, unsigned long pc,
+		       unsigned long r0, bool be)
 {
 	struct vcpu_reset_state *reset_state;
-	struct kvm *kvm = source_vcpu->kvm;
-	struct kvm_vcpu *vcpu = NULL;
 	int ret = PSCI_RET_SUCCESS;
-	unsigned long cpu_id;
-
-	cpu_id = smccc_get_arg1(source_vcpu);
-	if (!kvm_psci_valid_affinity(source_vcpu, cpu_id))
-		return PSCI_RET_INVALID_PARAMS;
-
-	vcpu = kvm_mpidr_to_vcpu(kvm, cpu_id);
-
-	/*
-	 * Make sure the caller requested a valid CPU and that the CPU is
-	 * turned off.
-	 */
-	if (!vcpu)
-		return PSCI_RET_INVALID_PARAMS;
 
 	spin_lock(&vcpu->arch.mp_state_lock);
 	if (!kvm_arm_vcpu_stopped(vcpu)) {
-		if (kvm_psci_version(source_vcpu) != KVM_ARM_PSCI_0_1)
+		if (kvm_psci_version(vcpu) != KVM_ARM_PSCI_0_1)
 			ret = PSCI_RET_ALREADY_ON;
 		else
 			ret = PSCI_RET_INVALID_PARAMS;
@@ -90,16 +75,16 @@ static unsigned long kvm_psci_vcpu_on(struct kvm_vcpu *source_vcpu)
 
 	reset_state = &vcpu->arch.reset_state;
 
-	reset_state->pc = smccc_get_arg2(source_vcpu);
+	reset_state->pc = pc;
 
 	/* Propagate caller endianness */
-	reset_state->be = kvm_vcpu_is_be(source_vcpu);
+	reset_state->be = be;
 
 	/*
 	 * NOTE: We always update r0 (or x0) because for PSCI v0.1
 	 * the general purpose registers are undefined upon CPU_ON.
 	 */
-	reset_state->r0 = smccc_get_arg3(source_vcpu);
+	reset_state->r0 = r0;
 
 	reset_state->reset = true;
 	kvm_make_request(KVM_REQ_VCPU_RESET, vcpu);
@@ -116,6 +101,41 @@ static unsigned long kvm_psci_vcpu_on(struct kvm_vcpu *source_vcpu)
 out_unlock:
 	spin_unlock(&vcpu->arch.mp_state_lock);
 	return ret;
+}
+
+static unsigned long kvm_psci_vcpu_on(struct kvm_vcpu *source_vcpu)
+{
+	struct kvm *kvm = source_vcpu->kvm;
+	struct kvm_vcpu *vcpu = NULL;
+	unsigned long cpu_id;
+
+	cpu_id = smccc_get_arg1(source_vcpu);
+	if (!kvm_psci_valid_affinity(source_vcpu, cpu_id))
+		return PSCI_RET_INVALID_PARAMS;
+
+	vcpu = kvm_mpidr_to_vcpu(kvm, cpu_id);
+
+	/*
+	 * Make sure the caller requested a valid CPU and that the CPU is
+	 * turned off.
+	 */
+	if (!vcpu)
+		return PSCI_RET_INVALID_PARAMS;
+
+	if (!gvm_cpu_local(&kvm->arch, vcpu->vcpu_id)) {
+		source_vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
+			.kind = KVM_GVM_ARM_CPU_ON,
+			.source = source_vcpu->vcpu_id, .target = vcpu->vcpu_id,
+			.address = smccc_get_arg2(source_vcpu),
+			.value = smccc_get_arg3(source_vcpu),
+			.flags = kvm_vcpu_is_be(source_vcpu),
+		};
+		kvm_make_request(KVM_REQ_GVM_FORWARD, source_vcpu);
+		return PSCI_RET_SUCCESS;
+	}
+	return kvm_psci_start_cpu(vcpu, smccc_get_arg2(source_vcpu),
+				  smccc_get_arg3(source_vcpu),
+				  kvm_vcpu_is_be(source_vcpu));
 }
 
 static unsigned long kvm_psci_vcpu_affinity_info(struct kvm_vcpu *vcpu)

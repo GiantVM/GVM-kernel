@@ -335,7 +335,13 @@ static bool access_gic_sgi(struct kvm_vcpu *vcpu,
 		}
 	}
 
-	vgic_v3_dispatch_sgi(vcpu, p->regval, g1);
+	if (vgic_v3_dispatch_sgi(vcpu, p->regval, g1)) {
+		vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
+			.kind = KVM_GVM_ARM_SGI, .source = vcpu->vcpu_id,
+			.value = p->regval, .flags = g1,
+		};
+		kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+	}
 
 	return true;
 }
@@ -3184,6 +3190,23 @@ int kvm_handle_sys_reg(struct kvm_vcpu *vcpu)
 
 	params = esr_sys64_to_params(esr);
 	params.regval = vcpu_get_reg(vcpu, Rt);
+
+	/* HCR.TTLB traps EL1 invalidations before they execute. A VMID
+	 * flush covers the local TLBs. Wait for peers on shareable TLBI
+	 * before the issuing CPU can resume past its barrier.
+	 */
+	if (vcpu->kvm->arch.local_cpu_num && params.is_write &&
+	    params.Op0 == 1 && params.Op1 == 0 && params.CRn == 8) {
+		kvm_flush_remote_tlbs(vcpu->kvm);
+		if (params.CRm != 7 && params.CRm != 6) {
+			vcpu->arch.gvm_event = (struct kvm_gvm_arm_event) {
+				.kind = KVM_GVM_ARM_TLBI, .source = vcpu->vcpu_id,
+			};
+			kvm_make_request(KVM_REQ_GVM_FORWARD, vcpu);
+		}
+		kvm_incr_pc(vcpu);
+		return 1;
+	}
 
 	if (!emulate_sys_reg(vcpu, &params))
 		return 1;

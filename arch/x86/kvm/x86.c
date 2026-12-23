@@ -4717,15 +4717,10 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		    boot_cpu_has(X86_FEATURE_NONSTOP_TSC) ? tsc_khz : 0;
 		break;
 	case KVM_CAP_GVM_TRANSPORTS:
-		r = KVM_GVM_CAP_SHM;
-		if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_TCP))
-			r |= KVM_GVM_CAP_TCP;
-		if (kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA))
-			r |= KVM_GVM_CAP_RDMA;
+		r = kvm_dsm_transports() | KVM_GVM_CAP_SHM;
 		break;
 	case KVM_CAP_X86_DSM:
-		r = !!(kvm_dsm_network_ops(KVM_DSM_TRANSPORT_TCP) ||
-		       kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA));
+		r = !!kvm_dsm_transports();
 		break;
 	case KVM_CAP_EXIT_HYPERCALL:
 		r = KVM_EXIT_HYPERCALL_VALID_MASK;
@@ -6973,6 +6968,18 @@ static int kvm_vm_ioctl_set_clock(struct kvm *kvm, void __user *argp)
 	return 0;
 }
 
+extern int exit_flag;
+
+/*
+ * The VMX PID table includes parked vCPU replicas. Hardware IPI delivery
+ * would post to the replica, bypassing the distributed ICR interception.
+ * Inhibit per VM before the first KVM_RUN, including same-host SHM.
+ */
+static void gvm_inhibit_apicv(struct kvm *kvm)
+{
+	kvm_set_apicv_inhibit(kvm, APICV_INHIBIT_REASON_DISABLE);
+}
+
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
 	struct kvm *kvm = filp->private_data;
@@ -7318,6 +7325,96 @@ set_pit2_out:
 		r = kvm_vm_ioctl_set_msr_filter(kvm, &filter);
 		break;
 	}
+	case KVM_GVM_IRQ_RDMA_LINKS:
+	case KVM_GVM_IRQ_LINKS:
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		return r;
+	case KVM_GVM_SHM_ENABLE: {
+		struct kvm_gvm_shm p;
+
+		if (copy_from_user(&p, argp, sizeof(p)))
+			return -EFAULT;
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = kvm_gvm_shm_enable(kvm, &p);
+		if (!r)
+			gvm_inhibit_apicv(kvm);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		return r;
+	}
+	case KVM_DSM_IPI: {
+		struct kvm_dipi_params params;
+		struct kvm_vcpu *vcpu = NULL;
+		r = -EFAULT;
+		if (copy_from_user(&params, argp, sizeof(params)))
+			goto out;
+
+		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
+		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
+		r = -EINVAL;
+		if (!vcpu || !vcpu->arch.apic)
+			goto out;
+		r = 0;
+		exit_flag = 1;
+		kvm_lapic_reg_write_remote(vcpu->arch.apic, params.val, params.val2, params.dest_id);
+		exit_flag = 0;
+		break;
+	}
+	case KVM_DSM_X2APIC: {
+		struct kvm_x2apic_params params;
+		struct kvm_vcpu *vcpu = NULL;
+		r = -EFAULT;
+		if (copy_from_user(&params, argp, sizeof(params)))
+			goto out;
+
+		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
+		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
+		r = -EINVAL;
+		if (!vcpu || !vcpu->arch.apic)
+			goto out;
+		r = 0;
+		kvm_x2apic_icr_write(vcpu->arch.apic, params.data);
+		break;
+	}
+	case KVM_DSM_APIC_BASE: {
+		struct kvm_apic_base_params params;
+		struct kvm_vcpu *vcpu = NULL;
+		r = -EFAULT;
+		if (copy_from_user(&params, argp, sizeof(params)))
+			goto out;
+
+		/* Wire IDs are architectural vCPU/APIC IDs, not array indices. */
+		vcpu = kvm_get_vcpu_by_id(kvm, params.vcpu_id);
+		r = -EINVAL;
+		if (!vcpu || !vcpu->arch.apic)
+			goto out;
+		r = 0;
+		struct msr_data msr_info =
+		{
+			.host_initiated = params.host,
+			.index = params.index,
+			.data = params.data,
+		};
+
+		/* APIC mode changes touch VMCS state. This VM ioctl runs on
+		 * a forwarding thread, outside the normal vCPU ioctl context. */
+		r = mutex_lock_killable(&vcpu->mutex);
+		if (r)
+			goto out;
+		vcpu_load(vcpu);
+		kvm_vcpu_srcu_read_lock(vcpu);
+		r = kvm_set_apic_base(vcpu, &msr_info) ? -EINVAL : 0;
+		kvm_vcpu_srcu_read_unlock(vcpu);
+		vcpu_put(vcpu);
+		mutex_unlock(&vcpu->mutex);
+		break;
+	}
+	case KVM_DSM_ENABLE:
+		r = kvm_vm_ioctl_dsm(kvm, ioctl, arg);
+		if (!r)
+			gvm_inhibit_apicv(kvm);
+		break;
 	default:
 		r = kvm_vm_ioctl_dsm(kvm, ioctl, arg);
 	}
@@ -12944,6 +13041,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 	kvm_page_track_cleanup(kvm);
 	gvm_notify_free(kvm);
 	gvm_irq_free(kvm);
+	kvm_gvm_shm_leave(kvm);
 	kvm_dsm_free(kvm);
 	kvm_xen_destroy_vm(kvm);
 	kvm_hv_destroy_vm(kvm);

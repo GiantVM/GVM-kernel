@@ -914,12 +914,17 @@ static int kvm_mmu_notifier_test_young(struct mmu_notifier *mn,
 					     kvm_test_age_gfn);
 }
 
+void __weak kvm_arch_mmu_notifier_release(struct kvm *kvm)
+{
+}
+
 static void kvm_mmu_notifier_release(struct mmu_notifier *mn,
 				     struct mm_struct *mm)
 {
 	struct kvm *kvm = mmu_notifier_to_kvm(mn);
 	int idx;
 
+	kvm_arch_mmu_notifier_release(kvm);
 	idx = srcu_read_lock(&kvm->srcu);
 	kvm_flush_shadow_all(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
@@ -4654,7 +4659,7 @@ static int kvm_vm_ioctl_enable_dirty_log_ring(struct kvm *kvm, u32 size)
 
 	mutex_lock(&kvm->lock);
 
-#ifdef CONFIG_X86
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
 	/* Serialize with kvm_dsm_init(): DSM needs bitmap dirty logging. */
 	if (kvm->arch.dsm_enabled) {
 		mutex_unlock(&kvm->lock);

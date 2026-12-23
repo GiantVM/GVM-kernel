@@ -22,16 +22,8 @@ kvm-$(CONFIG_X86_64) += mmu/tdp_iter.o mmu/tdp_mmu.o
 kvm-$(CONFIG_KVM_XEN)	+= xen.o
 kvm-$(CONFIG_KVM_SMM)	+= smm.o
 
-# Per-VM opt-in. Build the available backends with KVM, never link a
-# built-in KVM against a modular InfiniBand core.
-kvm-y += dsm.o dsm-util.o dsm-network.o ivy.o gvm-shm.o gvm-irq.o gvm-ioeventfd.o gvm-trace.o
-kvm-$(CONFIG_INET) += ktcp.o
-ifneq ($(filter y $(CONFIG_KVM),$(CONFIG_INFINIBAND)),)
-ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)
-ccflags-y += -DGVM_HAVE_RDMA
-kvm-y += krdma.o gvm-irq-rdma.o
-endif
-endif
+include $(srctree)/virt/kvm/gvm/Makefile.kvm
+kvm-y += gvm-shm.o gvm-irq.o gvm-ioeventfd.o gvm-trace.o
 
 kvm-intel-y		+= vmx/vmx.o vmx/vmenter.o vmx/pmu_intel.o vmx/vmcs12.o \
 			   vmx/hyperv.o vmx/nested.o vmx/posted_intr.o

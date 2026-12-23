@@ -13,6 +13,8 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/bitmap.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/types.h>
 #include <linux/jump_label.h>
 #include <linux/kvm_types.h>
@@ -25,6 +27,7 @@
 #include <asm/cputype.h>
 #include <asm/daifflags.h>
 #include <asm/fpsimd.h>
+#include <linux/kvm.h>
 #include <asm/kvm.h>
 #include <asm/kvm_asm.h>
 
@@ -50,6 +53,7 @@
 #define KVM_REQ_RELOAD_PMU	KVM_ARCH_REQ(5)
 #define KVM_REQ_SUSPEND		KVM_ARCH_REQ(6)
 #define KVM_REQ_RESYNC_PMU_EL0	KVM_ARCH_REQ(7)
+#define KVM_REQ_GVM_FORWARD	KVM_ARCH_REQ(10)
 
 #define KVM_DIRTY_LOG_MANUAL_CAPS   (KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | \
 				     KVM_DIRTY_LOG_INITIALLY_SET)
@@ -202,6 +206,8 @@ struct kvm_protected_vm {
 	struct kvm_hyp_memcache teardown_mc;
 };
 
+#include <linux/kvm_gvm_types.h>
+
 struct kvm_arch {
 	struct kvm_s2_mmu mmu;
 
@@ -279,7 +285,31 @@ struct kvm_arch {
 	 * the associated pKVM instance in the hypervisor.
 	 */
 	struct kvm_protected_vm pkvm;
+
+	bool dsm_enabled;
+	u32 dsm_transport;
+	const struct kvm_network_ops *dsm_network_ops;
+	int dsm_id;
+	struct kvm_dsm_memslots *dsm_hvaslots;
+	struct mutex dsm_lock;
+
+	struct mutex conn_init_lock;
+
+	struct task_struct *dsm_thread;
+	kconnection_t **dsm_conn_socks;
+	bool dsm_stopped;
+
+	u32 cluster_iplist_len;
+	char **cluster_iplist;
+	unsigned int local_cpu_num;
 };
+
+static inline bool gvm_cpu_local(struct kvm_arch *arch, unsigned int cpu)
+{
+	unsigned int n = READ_ONCE(arch->local_cpu_num);
+
+	return !n || cpu / n == arch->dsm_id;
+}
 
 struct kvm_vcpu_fault_info {
 	u64 esr_el2;		/* Hyp Syndrom Register */
@@ -555,6 +585,8 @@ struct kvm_vcpu_arch {
 	struct arch_timer_cpu timer_cpu;
 	struct kvm_pmu pmu;
 
+	struct kvm_gvm_arm_event gvm_event;
+
 	/*
 	 * Guest registers we preserve during guest debugging.
 	 *
@@ -738,7 +770,6 @@ struct kvm_vcpu_arch {
 /* WFI instruction trapped */
 #define IN_WFI			__vcpu_single_flag(sflags, BIT(7))
 
-
 /* Pointer to the vcpu's SVE FFR for sve_{save,load}_state() */
 #define vcpu_sve_pffr(vcpu) (kern_hyp_va((vcpu)->arch.sve_state) +	\
 			     sve_ffr_offset((vcpu)->arch.sve_max_vl))
@@ -894,6 +925,11 @@ static inline bool __vcpu_write_sys_reg_to_cpu(u64 val, int reg)
 
 struct kvm_vm_stat {
 	struct kvm_vm_stat_generic generic;
+	#ifdef KVM_DSM_PF_PROFILE
+	ulong total_dsm_pfs;
+	ulong total_tx_bytes;
+	ulong total_tx_latency; /* in us */
+	#endif
 };
 
 struct kvm_vcpu_stat {

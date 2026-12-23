@@ -317,7 +317,11 @@ repoll:
 	}
 	ret = __ktcp_receive(cb->socket, (char *)&hdr, sizeof(hdr),
 			     flags | SOCK_NONBLOCK);
-	if (ret == -EAGAIN && !ktcp_stopping()) {
+	if (ret == -EAGAIN) {
+		if (ktcp_stopping()) {
+			ret = -ERESTARTSYS;
+			goto out;
+		}
 		mutex_unlock(&cb->rlock);
 		usec_sleep = min(usec_sleep + 1, 1000U);
 		usleep_range(usec_sleep, usec_sleep);

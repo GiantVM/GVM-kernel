@@ -15,7 +15,9 @@
 
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
+#ifdef CONFIG_X86
 #include "mmu.h"
+#endif
 #include "dsm.h" /* KVM_DSM_DEBUG */
 #include "dsm-util.h"
 
@@ -335,8 +337,8 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	struct kvm_dsm_memory_slot *slot;
 	struct kvm_dsm_info *info;
 
-	struct dsm_profile_info read_most[N];
-	struct dsm_profile_info write_most[N];
+	struct dsm_profile_info read_most[N] = {};
+	struct dsm_profile_info write_most[N] = {};
 	unsigned read_faults = 0, write_faults = 0;
 	int i, j, k;
 
@@ -376,7 +378,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	printk(KERN_INFO "kvm-dsm: node-%d most frequently read %d pages\n",
 			kvm->arch.dsm_id, N);
 	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
-	for (i = 0; i < N; i++) {
+	for (i = 0; i < N && read_most[i].read_pf; i++) {
 		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", read_most[i].vfn,
 				read_most[i].gfn, (int)read_most[i].is_smm,
 				read_most[i].read_pf, read_most[i].write_pf);
@@ -385,7 +387,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	printk(KERN_INFO "kvm-dsm: node-%d most frequently written %d pages\n",
 			kvm->arch.dsm_id, N);
 	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
-	for (i = 0; i < N; i++) {
+	for (i = 0; i < N && write_most[i].write_pf; i++) {
 		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", write_most[i].vfn,
 				write_most[i].gfn, (int)write_most[i].is_smm,
 				write_most[i].read_pf, write_most[i].write_pf);

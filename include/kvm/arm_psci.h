@@ -37,6 +37,8 @@ static inline int kvm_psci_version(struct kvm_vcpu *vcpu)
 }
 
 
+int kvm_psci_start_cpu(struct kvm_vcpu *vcpu, unsigned long pc,
+		       unsigned long r0, bool be);
 int kvm_psci_call(struct kvm_vcpu *vcpu);
 
 #endif /* __KVM_ARM_PSCI_H__ */
