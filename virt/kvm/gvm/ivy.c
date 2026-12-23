@@ -589,6 +589,25 @@ out:
 	return ret;
 }
 
+/*
+ * DSM faults can originate in device and transport workers without a
+ * running vCPU. Only enter KVM's dirty logging path for tracked slots.
+ */
+static int dsm_write_page(struct kvm *kvm, struct kvm_memory_slot *slot,
+			  gfn_t gfn, const void *data, int offset, int len)
+{
+	unsigned long hva;
+
+	if (kvm_slot_dirty_track_enabled(slot))
+		return __kvm_write_guest_page(kvm, slot, gfn, data, offset, len);
+
+	hva = gfn_to_hva_memslot(slot, gfn);
+	if (kvm_is_error_hva(hva) ||
+	    copy_to_user((void __user *)hva + offset, data, len))
+		return -EFAULT;
+	return 0;
+}
+
 /* Lock the complete range before touching its first byte. Only an exclusive
  * owner can store without invalidation. Shared or pinned pages and stale
  * routes decline the whole request without changing data or ownership.
@@ -630,7 +649,7 @@ static int dma_at_owner(struct kvm *kvm, const struct dsm_request *req, char *da
 		int err;
 
 		if (write)
-			err = __kvm_write_guest_page(kvm, ms, gfn, data, off, n);
+			err = dsm_write_page(kvm, ms, gfn, data, off, n);
 		else
 			err = __kvm_read_guest_page(ms, gfn, data, off, n);
 		if (err) {
@@ -1051,7 +1070,7 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		dsm_decode_diff(page, resp_len, memslot, gfn);
 
 		if (!dsm_is_owner(slot, vfn) && resp_len > 0) {
-			ret = __kvm_write_guest_page(kvm, memslot, gfn, page, 0, PAGE_SIZE);
+			ret = dsm_write_page(kvm, memslot, gfn, page, 0, PAGE_SIZE);
 			if (ret < 0) {
 				dsm_debug_v("kvm write guest page error");
 				goto out_error;
@@ -1112,7 +1131,7 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
 
 		dsm_decode_diff(page, resp_len, memslot, gfn);
-		ret = __kvm_write_guest_page(kvm,memslot, gfn, page, 0, PAGE_SIZE);
+		ret = dsm_write_page(kvm, memslot, gfn, page, 0, PAGE_SIZE);
 		if (ret < 0){
 			dsm_debug_v("kvm write guest page error");
 			goto out_error;

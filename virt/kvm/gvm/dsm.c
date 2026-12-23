@@ -799,7 +799,27 @@ static int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 	return ret;
 }
 
-int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
+/* Both the guest RAM mapping and the device buffer belong to QEMU.
+ * Neither is a kernel pointer, including on hosts with privileged access
+ * to user mappings disabled.
+ */
+static int dsm_copy_user(void __user *dst, const void __user *src, size_t len)
+{
+	char buf[256];
+
+	while (len) {
+		size_t n = min(len, sizeof(buf));
+
+		if (copy_from_user(buf, src, n) || copy_to_user(dst, buf, n))
+			return -EFAULT;
+		dst += n;
+		src += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		unsigned long userspace_addr, unsigned long length, bool write)
 {
 	struct kvm_dsm_memory_slot *slot;
@@ -809,9 +829,12 @@ int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 	bool is_smm;
 	unsigned long npages, gfn_npages, i, j;
 	unsigned long hva_start, hva_end, l;
-	void *user_buf;
+	void __user *user_buf, *ram;
 	int idx, ret = 0;
 
+	if (!length || !access_ok((void __user *)host_virt_addr, length) ||
+	    !access_ok((void __user *)userspace_addr, length))
+		return -EINVAL;
 	if (current->mm != kvm->mm)
 		return -EFAULT;
 	if (!kvm->arch.dsm_enabled)
@@ -838,6 +861,10 @@ int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		for (i = 0; i < npages; i += gfn_npages) {
 			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &is_smm, NULL,NULL);
 			memslot = __gfn_to_memslot(__kvm_memslots(kvm, is_smm), gfn);
+			if (!memslot) {
+				ret = -EFAULT;
+				goto out_unlock;
+			}
 			gfn_npages = min(npages - i, (unsigned long)(memslot->base_gfn +
 						memslot->npages - gfn));
 			for (j = 0; j < gfn_npages; j++) {
@@ -849,7 +876,7 @@ int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 
 do_memcpy:
 		hva_start = max(host_virt_addr, (unsigned long)(vfn << PAGE_SHIFT));
-		user_buf = (void *)(userspace_addr + hva_start - host_virt_addr);
+		user_buf = (void __user *)(userspace_addr + hva_start - host_virt_addr);
 		if (slot) {
 			hva_end = min(host_virt_addr + length, (unsigned long)
 					(slot->base_vfn + slot->npages) << PAGE_SHIFT);
@@ -857,15 +884,15 @@ do_memcpy:
 			hva_end = min(host_virt_addr + length, (unsigned long)
 					(vfn + 1) << PAGE_SHIFT);
 		}
-		/* This is actually an user-to-user memcpy, but as we are sure that
-		 * hva is valid, we can treat it as kernel memory. */
 		l = hva_end - hva_start;
-		if (write)
-			ret = __copy_from_user((void *)hva_start, user_buf, l);
-		else
-			ret = __copy_to_user(user_buf, (void *)hva_start, l);
-		if (!slot)
+		ram = (void __user *)hva_start;
+		ret = write ? dsm_copy_user(ram, user_buf, l) :
+			      dsm_copy_user(user_buf, ram, l);
+		if (!slot) {
+			if (ret)
+				goto out;
 			continue;
+		}
 
 out_unlock:
 		for (i = 0; i < npages; i++) {
