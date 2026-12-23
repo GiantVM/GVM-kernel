@@ -20,8 +20,8 @@ bool gvm_irq_remote(struct kvm_vcpu *v)
 	/* Pair with publication of the immutable owner map in gvm_irq_attach(). */
 	struct gvm_irq_router *r = smp_load_acquire(&v->kvm->arch.gvm_irqs);
 
-	return r && r->arch.owner[v->vcpu_id] < DSM_MAX_INSTANCES &&
-	       r->arch.owner[v->vcpu_id] != v->kvm->arch.dsm_id;
+	return r && gvm_irq_owner(r, v->vcpu_id) < DSM_MAX_INSTANCES &&
+	       gvm_irq_owner(r, v->vcpu_id) != v->kvm->arch.dsm_id;
 }
 
 static bool routing_reg(u64 reg)
@@ -70,7 +70,7 @@ static int apply_apic_base(struct irq_peer *p, const struct irq_msg *m)
 	struct kvm_vcpu *v;
 	int ret;
 
-	if (m->id >= KVM_MAX_VCPU_IDS || kvm->arch.gvm_irqs->arch.owner[m->id] != p->id)
+	if (gvm_irq_owner(kvm->arch.gvm_irqs, m->id) != p->id)
 		return -EINVAL;
 	v = kvm_get_vcpu_by_id(kvm, m->id);
 	if (!v || !lapic_in_kernel(v))
@@ -101,9 +101,11 @@ int gvm_irq_send(struct kvm_vcpu *v, const struct kvm_lapic_irq *irq,
 		.trigger = !!irq->trig_mode, .rtc = !!map,
 	};
 
+	u8 owner = gvm_irq_owner(r, m.id);
+
 	/* KVM_HC_KICK_CPU uses APIC_DM_REMRD for PV unhalt. */
-	if (m.mode == APIC_DM_EXTINT ||
-	    gvm_irq_enqueue(&r->peer[r->arch.owner[m.id]], &m))
+	if (owner >= DSM_MAX_INSTANCES || m.mode == APIC_DM_EXTINT ||
+	    gvm_irq_enqueue(&r->peer[owner], &m))
 		return 0;
 	if (map) {
 		__set_bit(m.id, map->map);
@@ -200,7 +202,7 @@ static int receive_irq(struct irq_peer *p, struct irq_msg *m)
 	v = kvm_get_vcpu_by_id(kvm, m->id);
 	if (!v || !lapic_in_kernel(v))
 		return -EINVAL;
-	owner = r->arch.owner[m->id];
+	owner = gvm_irq_owner(r, m->id);
 	if (m->type == APIC_STATE) {
 		if (owner != p->id || !routing_reg(m->addr))
 			return -EINVAL;
@@ -259,23 +261,9 @@ int gvm_irq_receive(struct irq_peer *p, struct irq_msg *m)
 	return ret;
 }
 
-int gvm_irq_validate(struct kvm *kvm, struct gvm_irq_router *r, u32 *ids, u32 cpus)
+bool gvm_arch_irq_vcpu_valid(struct kvm_vcpu *v, u32 index, u32 per_node)
 {
-	int i;
-
-	if (!irqchip_in_kernel(kvm))
-		return -EINVAL;
-	memset(r->arch.owner, 0xff, sizeof(r->arch.owner));
-	for (i = 0; i < cpus; i++) {
-		struct kvm_vcpu *v;
-
-		if (ids[i] >= KVM_MAX_VCPU_IDS || r->arch.owner[ids[i]] != 0xff ||
-		    ids[i] >= kvm->arch.max_vcpu_ids)
-			return -EINVAL;
-		v = kvm_get_vcpu_by_id(kvm, ids[i]);
-		if (!v || !lapic_in_kernel(v) || READ_ONCE(v->arch.gvm_runs_here))
-			return -EINVAL;
-		r->arch.owner[ids[i]] = i / (cpus / kvm->arch.gvm->cluster_iplist_len);
-	}
-	return 0;
+	return irqchip_in_kernel(v->kvm) &&
+	       v->vcpu_id < v->kvm->arch.max_vcpu_ids && lapic_in_kernel(v) &&
+	       !READ_ONCE(v->arch.gvm_runs_here);
 }

@@ -154,6 +154,27 @@ static int make_worker(struct irq_peer *p, struct task_struct **worker,
 	return 0;
 }
 
+/* The ordered ID list is partitioned by CPU index, not by hardware ID. */
+static int gvm_irq_build_topology(struct kvm *kvm, struct gvm_irq_router *r,
+				  const u32 *ids, u32 cpus, u32 nodes)
+{
+	u32 i, per_node = cpus / nodes;
+
+	memset(r->owner, U8_MAX, sizeof(r->owner));
+	for (i = 0; i < cpus; i++) {
+		struct kvm_vcpu *vcpu;
+		u32 id = ids[i];
+
+		if (id >= KVM_MAX_VCPU_IDS || r->owner[id] != U8_MAX)
+			return -EINVAL;
+		vcpu = kvm_get_vcpu_by_id(kvm, id);
+		if (!vcpu || !gvm_arch_irq_vcpu_valid(vcpu, i, per_node))
+			return -EINVAL;
+		r->owner[id] = i / per_node;
+	}
+	return 0;
+}
+
 int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 {
 	struct kvm_gvm_irq_links cfg;
@@ -182,7 +203,7 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 		kfree(ids);
 		return -ENOMEM;
 	}
-	ret = gvm_irq_validate(kvm, r, ids, cfg.cpus);
+	ret = gvm_irq_build_topology(kvm, r, ids, cfg.cpus, cfg.nodes);
 	if (ret)
 		goto fail;
 	for (i = 0; i < cfg.nodes; i++) {

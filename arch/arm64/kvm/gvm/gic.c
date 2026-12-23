@@ -39,18 +39,10 @@ static int gvm_arm_apply(struct kvm *kvm, const struct kvm_gvm_arm_event *event)
 	}
 }
 
-int gvm_irq_validate(struct kvm *kvm, struct gvm_irq_router *r, u32 *ids, u32 cpus)
+bool gvm_arch_irq_vcpu_valid(struct kvm_vcpu *vcpu, u32 index, u32 per_node)
 {
-	u32 i;
-
-	if (!irqchip_in_kernel(kvm) ||
-	    cpus != kvm->arch.local_cpu_num * kvm->arch.gvm->cluster_iplist_len)
-		return -EINVAL;
-	for (i = 0; i < cpus; i++)
-		if (ids[i] != i || !kvm_get_vcpu_by_id(kvm, i))
-			return -EINVAL;
-	r->arch.cpus = cpus;
-	return 0;
+	return irqchip_in_kernel(vcpu->kvm) && vcpu->vcpu_id == index &&
+	       per_node == vcpu->kvm->arch.local_cpu_num;
 }
 
 /* CPU_ON and TLBI must complete before the initiating vCPU resumes.
@@ -75,7 +67,7 @@ int gvm_irq_receive(struct irq_peer *p, struct irq_msg *m)
 		return 0;
 	}
 	if (e->kind != KVM_GVM_ARM_SPI &&
-	    e->source / kvm->arch.local_cpu_num != p->id)
+	    gvm_irq_owner(kvm->arch.gvm_irqs, e->source) != p->id)
 		return -EINVAL;
 	idx = srcu_read_lock(&kvm->srcu);
 	ret = gvm_arm_apply(kvm, e);
@@ -111,13 +103,14 @@ int gvm_arm_send(struct kvm *kvm, const struct kvm_gvm_arm_event *event)
 	unsigned int i;
 	int ret;
 
-	if (event->kind == KVM_GVM_ARM_CPU_ON && event->target >= r->arch.cpus)
+	if (event->kind == KVM_GVM_ARM_CPU_ON &&
+	    gvm_irq_owner(r, event->target) >= DSM_MAX_INSTANCES)
 		return -EINVAL;
 	for (i = 0; i < kvm->arch.gvm->cluster_iplist_len; i++) {
 		if (i == kvm->arch.dsm_id)
 			continue;
 		if (event->kind == KVM_GVM_ARM_CPU_ON &&
-		    i != event->target / kvm->arch.local_cpu_num)
+		    i != gvm_irq_owner(r, event->target))
 			continue;
 		ret = needs_reply(event->kind) ? gic_call(&r->peer[i], &m) :
 						 gvm_irq_enqueue(&r->peer[i], &m);

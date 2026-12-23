@@ -8,6 +8,5 @@ struct irq_msg {
 };
 
 struct gvm_irq_arch {
-	u8 owner[KVM_MAX_VCPU_IDS];
 	unsigned long eoi[KVM_MAX_VCPUS][BITS_TO_LONGS(256)];
 };

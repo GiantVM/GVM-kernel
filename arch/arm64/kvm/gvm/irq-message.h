@@ -6,5 +6,5 @@ struct irq_msg {
 };
 
 struct gvm_irq_arch {
-	u32 cpus;
+	/* The GIC needs no extra per-router state. */
 };
