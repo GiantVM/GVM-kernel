@@ -3884,15 +3884,23 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 	case MTRRphysBase_MSR(0) ... MSR_MTRRfix4K_F8000:
 	case MSR_MTRRdefType:
 		return kvm_mtrr_set_msr(vcpu, msr, data);
-	case MSR_IA32_APICBASE:
-		if (!msr_info->host_initiated && kvm_gvm_active(vcpu->kvm)) {
+	case MSR_IA32_APICBASE: {
+		int ret = kvm_set_apic_base(vcpu, msr_info);
+
+		if (ret || msr_info->host_initiated || !kvm_gvm_active(vcpu->kvm))
+			return ret;
+		if (vcpu->kvm->arch.gvm_irqs) {
+			gvm_irq_apic_base(vcpu, data);
+		} else {
+			/* Legacy userspace routing for shared-memory VMs. */
 			vcpu->run->exit_reason = KVM_EXIT_DSM_APIC_BASE;
 			vcpu->run->x2msr_base.id = vcpu->vcpu_id;
 			vcpu->run->x2msr_base.host = false;
-			vcpu->run->x2msr_base.index = msr_info->index;
-			vcpu->run->x2msr_base.data = msr_info->data;
+			vcpu->run->x2msr_base.index = msr;
+			vcpu->run->x2msr_base.data = data;
 		}
-		return kvm_set_apic_base(vcpu, msr_info);
+		return 0;
+	}
 	case APIC_BASE_MSR ... APIC_BASE_MSR + 0xff:
 		return kvm_x2apic_msr_write(vcpu, msr, data);
 	case MSR_IA32_TSC_DEADLINE:
@@ -4698,6 +4706,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		r = !!kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA);
 		break;
 	case KVM_CAP_GVM_IOEVENTFD:
+	case KVM_CAP_GVM_IRQ_APIC_BASE:
 	case KVM_CAP_GVM_IRQ_LINKS:
 		r = IS_ENABLED(CONFIG_INET);
 		break;

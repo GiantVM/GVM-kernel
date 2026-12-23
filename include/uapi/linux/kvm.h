@@ -1221,6 +1221,7 @@ struct kvm_ppc_resize_hpt {
 #define KVM_CAP_GVM_TRANSPORTS 0x47564d01
 /* One connected IRQ stream per peer, indexed by DSM node ID. */
 #define KVM_CAP_GVM_IRQ_LINKS 0x47564d03
+#define KVM_CAP_GVM_IRQ_APIC_BASE 0x47564d06
 struct kvm_gvm_irq_links {
 	__u32 nodes;
 	__u32 cpus;

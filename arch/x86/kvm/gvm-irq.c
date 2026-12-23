@@ -12,7 +12,7 @@
 #include "gvm-irq.h"
 #include "gvm-irq-rdma.h"
 
-enum { INJECT = 1, EOI, IO_READ, IO_WRITE, IO_REPLY, APIC_STATE };
+enum { INJECT = 1, EOI, IO_READ, IO_WRITE, IO_REPLY, APIC_STATE, APIC_BASE_UPDATE };
 struct irq_msg {
 	u32 type, id;
 	u16 mode;
@@ -24,7 +24,7 @@ struct irq_peer {
 	struct kvm *kvm;
 	struct socket *sock;
 	struct gvm_irq_rdma *rdma;
-	u64 sent, received;
+	u64 sent, received, base_updates;
 	struct task_struct *tx, *rx;
 	spinlock_t lock;
 	wait_queue_head_t wait;
@@ -78,20 +78,65 @@ static bool routing_reg(u64 reg)
 	       reg == APIC_SPIV;
 }
 
-/* Logical destination lookup also needs the parked LAPICs' routing state. */
-void gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val)
+/* Keep mode changes ordered with the other LAPIC routing registers. */
+static void replicate_apic(struct kvm_vcpu *v, struct irq_msg *m)
 {
-	/* Pair with publication of the immutable owner map in gvm_irq_attach(). */
 	struct gvm_irq_router *r = smp_load_acquire(&v->kvm->arch.gvm_irqs);
-	struct irq_msg m = { .type = APIC_STATE, .id = v->vcpu_id,
-			     .addr = reg, .data = val };
 	int i;
 
-	if (!r || !routing_reg(reg) || gvm_irq_remote(v))
+	if (!r || gvm_irq_remote(v))
 		return;
 	for (i = 0; i < v->kvm->arch.cluster_iplist_len; i++)
 		if (i != v->kvm->arch.dsm_id)
-			enqueue(&r->peer[i], &m);
+			enqueue(&r->peer[i], m);
+}
+
+void gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val)
+{
+	struct irq_msg m = { .type = APIC_STATE, .id = v->vcpu_id,
+			     .addr = reg, .data = val };
+
+	if (routing_reg(reg))
+		replicate_apic(v, &m);
+}
+
+void gvm_irq_apic_base(struct kvm_vcpu *v, u64 base)
+{
+	struct irq_msg m = { .type = APIC_BASE_UPDATE, .id = v->vcpu_id,
+			     .data = base };
+
+	replicate_apic(v, &m);
+}
+
+/* Only the owner can update its parked copy. Acquire the vCPU mutex
+ * outside SRCU, as in the vCPU ioctl path. Mode changes may touch VMCS.
+ */
+static int apply_apic_base(struct irq_peer *p, const struct irq_msg *m)
+{
+	struct kvm *kvm = p->kvm;
+	struct msr_data msr = { .index = MSR_IA32_APICBASE, .data = m->data };
+	struct kvm_vcpu *v;
+	int ret;
+
+	if (m->id >= KVM_MAX_VCPU_IDS || kvm->arch.gvm_irqs->owner[m->id] != p->id)
+		return -EINVAL;
+	v = kvm_get_vcpu_by_id(kvm, m->id);
+	if (!v || !lapic_in_kernel(v))
+		return -EINVAL;
+	mutex_lock(&v->mutex);
+	if (READ_ONCE(v->arch.gvm_runs_here)) {
+		mutex_unlock(&v->mutex);
+		return -EINVAL;
+	}
+	vcpu_load(v);
+	kvm_vcpu_srcu_read_lock(v);
+	ret = kvm_set_apic_base(v, &msr);
+	kvm_vcpu_srcu_read_unlock(v);
+	vcpu_put(v);
+	mutex_unlock(&v->mutex);
+	if (!ret)
+		p->base_updates++;
+	return ret ? -EINVAL : 0;
 }
 
 int gvm_irq_send(struct kvm_vcpu *v, const struct kvm_lapic_irq *irq,
@@ -293,6 +338,12 @@ static int irq_worker(void *arg)
 			p->sent++;
 		} else {
 			p->received++;
+			if (m.type == APIC_BASE_UPDATE) {
+				ret = apply_apic_base(p, &m);
+				if (ret)
+					break;
+				continue;
+			}
 			idx = srcu_read_lock(&p->kvm->srcu);
 			ret = receive_irq(p, &m);
 			srcu_read_unlock(&p->kvm->srcu, idx);
@@ -343,6 +394,9 @@ static void release_links(struct gvm_irq_router *r)
 		if (p->sent || p->received)
 			pr_info("kvm-gvm: IRQ peer=%d transport=%s sent=%llu received=%llu\n",
 				p->id, p->rdma ? "rdma" : "tcp", p->sent, p->received);
+		if (p->base_updates)
+			pr_info("kvm-gvm: APIC base peer=%d applied=%llu\n",
+				p->id, p->base_updates);
 		kfifo_free(&p->queue);
 	}
 }

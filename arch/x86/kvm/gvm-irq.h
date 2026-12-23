@@ -6,6 +6,7 @@ struct dest_map;
 int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma);
 void gvm_irq_stop(struct kvm *kvm);
 void gvm_irq_free(struct kvm *kvm);
+void gvm_irq_apic_base(struct kvm_vcpu *v, u64 base);
 void gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val);
 bool gvm_irq_remote(struct kvm_vcpu *v);
 int gvm_irq_send(struct kvm_vcpu *v, const struct kvm_lapic_irq *irq,
