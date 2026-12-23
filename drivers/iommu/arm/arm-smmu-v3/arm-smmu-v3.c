@@ -15,9 +15,11 @@
 #include <linux/crash_dump.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io-pgtable.h>
 #include <linux/iopoll.h>
+#include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/of.h>
@@ -26,6 +28,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ats.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 
 #include "arm-smmu-v3.h"
 #include "../../dma-iommu.h"
@@ -2836,12 +2839,61 @@ static int arm_smmu_dev_disable_feature(struct device *dev,
 #define IS_HISI_PTT_DEVICE(pdev)	((pdev)->vendor == PCI_VENDOR_ID_HUAWEI && \
 					 (pdev)->device == 0xa12e)
 
+#ifndef MODULE
+#define ARM_SMMU_MAX_BYPASS_DEVICES	16
+
+static struct {
+	u16 vendor;
+	u16 device;
+} arm_smmu_bypass_devices[ARM_SMMU_MAX_BYPASS_DEVICES] __ro_after_init;
+static unsigned int arm_smmu_nr_bypass_devices __ro_after_init;
+
+static int __init arm_smmu_bypass_dev_setup(char *str)
+{
+	char *vendor_id = strsep(&str, ":");
+	unsigned int index = arm_smmu_nr_bypass_devices;
+	u16 vendor, device;
+
+	if (!str || kstrtou16(vendor_id, 16, &vendor) ||
+	    kstrtou16(str, 16, &device))
+		return -EINVAL;
+	if (index == ARRAY_SIZE(arm_smmu_bypass_devices))
+		return -ENOSPC;
+
+	arm_smmu_bypass_devices[index].vendor = vendor;
+	arm_smmu_bypass_devices[index].device = device;
+	arm_smmu_nr_bypass_devices++;
+
+	return 0;
+}
+early_param("smmu.bypassdev", arm_smmu_bypass_dev_setup);
+
+static bool arm_smmu_pci_bypass_requested(const struct pci_dev *pdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < arm_smmu_nr_bypass_devices; i++) {
+		if (arm_smmu_bypass_devices[i].vendor == pdev->vendor &&
+		    arm_smmu_bypass_devices[i].device == pdev->device)
+			return true;
+	}
+
+	return false;
+}
+#else
+static bool arm_smmu_pci_bypass_requested(const struct pci_dev *pdev)
+{
+	return false;
+}
+#endif
+
 static int arm_smmu_def_domain_type(struct device *dev)
 {
 	if (dev_is_pci(dev)) {
 		struct pci_dev *pdev = to_pci_dev(dev);
 
-		if (IS_HISI_PTT_DEVICE(pdev))
+		if (IS_HISI_PTT_DEVICE(pdev) ||
+		    arm_smmu_pci_bypass_requested(pdev))
 			return IOMMU_DOMAIN_IDENTITY;
 	}
 
