@@ -551,16 +551,9 @@ static int kvm_dsm_threadfn(void *data)
 out_accept_sock:
 	kvm->arch.dsm_network_ops->release(accept_sock);
 out_listen_sock:
-	for (i = 0; i < DSM_MAX_INSTANCES; i++) {
-		if (kvm->arch.dsm_conn_socks[i]) {
-			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[i]);
-		}
-		if (kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]) {
-			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]);
-		}
-	}
-	kfree(kvm->arch.dsm_conn_socks);
-
+	/* Workers can still be waiting for a forwarded reply. Join them
+	 * before releasing the outbound QPs and their completion queues.
+	 */
 	while (!list_empty(&conn_list)) {
 		conn = list_first_entry(&conn_list, struct dsm_conn, link);
 		list_del(&conn->link);
@@ -579,6 +572,16 @@ out_listen_sock:
 		kvm->arch.dsm_network_ops->release(conn->sock);
 		kfree(conn);
 	}
+
+	for (i = 0; i < DSM_MAX_INSTANCES; i++) {
+		if (kvm->arch.dsm_conn_socks[i]) {
+			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[i]);
+		}
+		if (kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]) {
+			kvm->arch.dsm_network_ops->release(kvm->arch.dsm_conn_socks[DSM_MAX_INSTANCES + i]);
+		}
+	}
+	kfree(kvm->arch.dsm_conn_socks);
 
 	kvm->arch.dsm_network_ops->release(listen_sock);
 

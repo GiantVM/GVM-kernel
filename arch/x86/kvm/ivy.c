@@ -171,7 +171,9 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 	}
 	else {
 retry:
-		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, capacity, SOCK_NONBLOCK, &tx_add);
+		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, capacity,
+				kvm->arch.dsm_transport == KVM_DSM_TRANSPORT_RDMA ?
+				0 : SOCK_NONBLOCK, &tx_add);
 		if (ret == -EAGAIN) {
 			retry_cnt++;
 			if (retry_cnt > 100000) {
