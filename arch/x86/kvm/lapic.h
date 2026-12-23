@@ -118,6 +118,8 @@ void kvm_inhibit_apic_access_page(struct kvm_vcpu *vcpu);
 bool kvm_irq_delivery_to_apic_fast(struct kvm *kvm, struct kvm_lapic *src,
 		struct kvm_lapic_irq *irq, int *r, struct dest_map *dest_map);
 void kvm_apic_send_ipi(struct kvm_lapic *apic, u32 icr_low, u32 icr_high);
+int kvm_lapic_reg_write_remote(struct kvm_lapic *apic, u32 reg, u32 val, u32 dest_id);
+void kvm_apic_send_ipi_remote(struct kvm_lapic *apic, u32 icr_low, u32 icr_high, u32 dest_id);
 
 u64 kvm_get_apic_base(struct kvm_vcpu *vcpu);
 int kvm_set_apic_base(struct kvm_vcpu *vcpu, struct msr_data *msr_info);
@@ -137,6 +139,9 @@ void kvm_lapic_sync_from_vapic(struct kvm_vcpu *vcpu);
 void kvm_lapic_sync_to_vapic(struct kvm_vcpu *vcpu);
 
 int kvm_x2apic_icr_write(struct kvm_lapic *apic, u64 data);
+#ifdef CONFIG_KVM_DSM
+bool kvm_gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr);
+#endif
 int kvm_x2apic_msr_write(struct kvm_vcpu *vcpu, u32 msr, u64 data);
 int kvm_x2apic_msr_read(struct kvm_vcpu *vcpu, u32 msr, u64 *data);
 
