@@ -36,8 +36,10 @@ enum kvm_dsm_request_type {
 	DSM_REQ_INVALIDATE,
 	DSM_REQ_READ,
 	DSM_REQ_WRITE,
+	DSM_DMA_READ,
+	DSM_DMA_WRITE,
 };
-static char* req_desc[3] = {"INV", "READ", "WRITE"};
+static char* req_desc[] = {"INV", "READ", "WRITE", "DMA_READ", "DMA_WRITE"};
 
 static inline copyset_t *dsm_get_copyset(
 		struct kvm_dsm_memory_slot *slot, hfn_t vfn)
@@ -121,6 +123,9 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 		.txid = generate_txid(kvm, dest_id),
 	};
 	int retry_cnt = 0;
+	bool dma = req->req_type == DSM_DMA_WRITE || req->req_type == DSM_DMA_READ;
+	size_t size = sizeof(*req) + (req->req_type == DSM_DMA_WRITE ? req->bytes : 0);
+	size_t capacity = dma ? req->bytes : PAGE_SIZE;
 
 	if (kvm->arch.dsm_stopped)
 		return -EINVAL;
@@ -153,8 +158,8 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 		// kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
 		// req->gfn, req->is_smm);
 // 
-	ret = kvm->arch.dsm_network_ops->send(*conn_sock, (const char *)req, sizeof(struct
-				dsm_request), 0, &tx_add);
+	ret = kvm->arch.dsm_network_ops->send(*conn_sock, (const char *)req, size,
+						 dma ? DSM_SEND_COMPACT : 0, &tx_add);
 	if (ret < 0) {
 		dsm_debug_v("send request to kvm %d failed\n", dest_id);
 		goto done;
@@ -162,11 +167,11 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 
 	retry_cnt = 0;
 	if (req->req_type == DSM_REQ_INVALIDATE) {
-		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, 0, &tx_add);
+		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, 1, 0, &tx_add);
 	}
 	else {
 retry:
-		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, SOCK_NONBLOCK, &tx_add);
+		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, capacity, SOCK_NONBLOCK, &tx_add);
 		if (ret == -EAGAIN) {
 			retry_cnt++;
 			if (retry_cnt > 100000) {
@@ -187,11 +192,6 @@ retry:
 	}
 
 done:
-	dsm_debug_v("kvm[%d] received response[0x%x] from kvm[%d] req_type[%s] gfn[0x%llx,%d] hash: 0x%x, ret=%d",
-			kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
-			req->gfn, req->is_smm, jhash(data, ret, JHASH_INITVAL), ret);
-	const u8 *data_u8 = data;
-	dsm_debug_v("data content: %02x %02x %02x %02x %02x %02x %02x %02x\n",data_u8[0], data_u8[1], data_u8[2], data_u8[3], data_u8[4], data_u8[5], data_u8[6], data_u8[7]);
 	return ret;
 }
 
@@ -514,6 +514,138 @@ out:
 	return ret;
 }
 
+/* Status travels in the reply's version field, never in the page directory.
+ * Only DECLINED permits a retry through the normal coherence protocol.
+ */
+enum dma_result { DMA_DONE, DMA_DECLINED, DMA_FAILED };
+
+static bool dma_slot_valid(struct kvm_memory_slot *ms, gfn_t gfn, int pages)
+{
+	return ms && ms->id < KVM_USER_MEM_SLOTS &&
+	       !(ms->flags & (KVM_MEMSLOT_INVALID | KVM_MEM_READONLY)) &&
+	       pages <= ms->npages - (gfn - ms->base_gfn);
+}
+
+/* SRCU protects both directories. Never wait for an owner while holding
+ * any page lock. A concurrent page transfer can only make the hint stale.
+ */
+int ivy_dma_copy(struct kvm *kvm, unsigned long hva, void __user *buf,
+		 size_t len, bool write)
+{
+	struct kvm_dsm_memory_slot *slot;
+	struct kvm_memory_slot *ms;
+	struct dsm_request *req;
+	struct dsm_response resp;
+	hfn_t vfn = hva >> PAGE_SHIFT;
+	bool smm = false;
+	gfn_t gfn;
+	unsigned int off = offset_in_page(hva);
+	int pages = DIV_ROUND_UP(off + len, PAGE_SIZE);
+	int owner, ret;
+
+	slot = vfn_to_hvaslot(kvm, vfn);
+	if (!slot || pages > slot->npages - (vfn - slot->base_vfn))
+		return DMA_DECLINED;
+	owner = READ_ONCE(slot->vfn_dsm_state[vfn - slot->base_vfn].state) >>
+		DSM_STATE_SHIFT;
+	if (owner == kvm->arch.dsm_id || owner >= kvm->arch.cluster_iplist_len)
+		return DMA_DECLINED;
+	gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, &smm, NULL, NULL);
+	if (gfn == (gfn_t)-1)
+		return -EFAULT;
+	ms = __gfn_to_memslot(__kvm_memslots(kvm, smm), gfn);
+	if (!dma_slot_valid(ms, gfn, pages) || __gfn_to_vfn_memslot(ms, gfn) != vfn)
+		return DMA_DECLINED;
+
+	req = kvzalloc(sizeof(*req) + len, GFP_KERNEL);
+	if (!req)
+		return DMA_DECLINED;
+	*req = (struct dsm_request) {
+		.req_type = write ? DSM_DMA_WRITE : DSM_DMA_READ,
+		.requester = kvm->arch.dsm_id, .msg_sender = kvm->arch.dsm_id,
+		.gfn = gfn, .is_smm = smm, .offset = off, .bytes = len,
+	};
+	ret = -EFAULT;
+	if (write && copy_from_user(req + 1, buf, len))
+		goto out;
+	ret = kvm_dsm_fetch(kvm, owner, false, req, req + 1, &resp);
+	if (ret < 0)
+		goto out;
+	if (resp.version == DMA_DECLINED && !ret) {
+		ret = DMA_DECLINED;
+		goto out;
+	}
+	if (resp.version != DMA_DONE || ret != (write ? 0 : len)) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = !write && copy_to_user(buf, req + 1, len) ? -EFAULT : 0;
+out:
+	kvfree(req);
+	return ret;
+}
+
+/* Lock the complete range before touching its first byte. Only an exclusive
+ * owner can store without invalidation. Shared or pinned pages and stale
+ * routes decline the whole request without changing data or ownership.
+ */
+static int dma_at_owner(struct kvm *kvm, const struct dsm_request *req, char *data)
+{
+	struct kvm_memory_slot *ms;
+	struct kvm_dsm_memory_slot *slot;
+	struct kvm_dsm_info *first;
+	unsigned int left = req->bytes, off = req->offset;
+	int pages = DIV_ROUND_UP(off + left, PAGE_SIZE);
+	int locked = 0, status = DMA_DECLINED;
+	bool write = req->req_type == DSM_DMA_WRITE;
+	hfn_t vfn;
+	gfn_t gfn = req->gfn;
+
+	ms = __gfn_to_memslot(__kvm_memslots(kvm, req->is_smm), gfn);
+	if (!dma_slot_valid(ms, gfn, pages))
+		return status;
+	vfn = __gfn_to_vfn_memslot(ms, gfn);
+	slot = vfn_to_hvaslot(kvm, vfn);
+	if (!slot || pages > slot->npages - (vfn - slot->base_vfn))
+		return status;
+	first = &slot->vfn_dsm_state[vfn - slot->base_vfn];
+	while (locked < pages) {
+		if (!mutex_trylock(&first[locked].lock))
+			goto out;
+		locked++;
+		if (!dsm_is_owner(slot, vfn) || !dsm_is_modified(slot, vfn) ||
+		    dsm_is_pinned(slot, vfn))
+			goto out;
+		vfn++;
+	}
+
+	status = DMA_DONE;
+	kthread_use_mm(kvm->mm);
+	while (left) {
+		unsigned int n = min_t(unsigned int, PAGE_SIZE - off, left);
+		int err;
+
+		if (write)
+			err = __kvm_write_guest_page(kvm, ms, gfn, data, off, n);
+		else
+			err = __kvm_read_guest_page(ms, gfn, data, off, n);
+		if (err) {
+			status = DMA_FAILED;
+			break;
+		}
+		data += n;
+		left -= n;
+		off = 0;
+		gfn++;
+	}
+	kthread_unuse_mm(kvm->mm);
+out:
+	while (locked)
+		mutex_unlock(&first[--locked].lock);
+	return status;
+}
+
+
 int ivy_kvm_dsm_handle_req(void *data)
 {
 	int ret = 0, idx;
@@ -532,8 +664,9 @@ int ivy_kvm_dsm_handle_req(void *data)
 	char *page;
 	int len;
 
-	/* Size of the maximum buffer is PAGE_SIZE */
-	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	/* A request and its reply reuse one per-worker buffer. */
+	BUILD_BUG_ON(sizeof(req) != 24);
+	page = kvmalloc(DSM_FRAME_MAX, GFP_KERNEL);
 	if (page == NULL)
 		return -ENOMEM;
 
@@ -548,8 +681,8 @@ int ivy_kvm_dsm_handle_req(void *data)
 			goto out;
 		}
 
-		len = kvm->arch.dsm_network_ops->receive(conn_sock, (char*)&req, 0, &tx_add);
-		BUG_ON(len > 0 && len != sizeof(struct dsm_request));
+		len = kvm->arch.dsm_network_ops->receive(conn_sock, page, DSM_FRAME_MAX,
+							  0, &tx_add);
 
 		if (len <= 0) {
 			peer_closed = len == -ENODATA;
@@ -557,7 +690,33 @@ int ivy_kvm_dsm_handle_req(void *data)
 			goto out;
 		}
 
-		BUG_ON(req.requester == kvm->arch.dsm_id);
+		ret = -EPROTO;
+		if (len < sizeof(req))
+			goto out;
+		memcpy(&req, page, sizeof(req));
+		if (req.requester == kvm->arch.dsm_id ||
+		    req.requester >= kvm->arch.cluster_iplist_len)
+			goto out;
+		if (req.req_type == DSM_DMA_READ || req.req_type == DSM_DMA_WRITE) {
+			bool write = req.req_type == DSM_DMA_WRITE;
+			char *payload = page + sizeof(req);
+
+			if (!req.bytes || req.bytes > DSM_DMA_MAX ||
+			    req.offset >= PAGE_SIZE ||
+			    len != sizeof(req) + (write ? req.bytes : 0))
+				goto out;
+			idx = srcu_read_lock(&kvm->srcu);
+			tx_add.version = dma_at_owner(kvm, &req, payload);
+			srcu_read_unlock(&kvm->srcu, idx);
+			len = !write && tx_add.version == DMA_DONE ? req.bytes : 0;
+			ret = kvm->arch.dsm_network_ops->send(conn_sock, payload, len,
+							      DSM_SEND_COMPACT, &tx_add);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+		if (len != sizeof(req) || req.req_type > DSM_REQ_WRITE)
+			goto out;
 
 retry_handle_req:
 		idx = srcu_read_lock(&kvm->srcu);
@@ -659,7 +818,7 @@ out_unlock:
 		dsm_unlock(kvm, slot, vfn,NULL);
 	srcu_read_unlock(&kvm->srcu, idx);
 out:
-	kfree(page);
+	kvfree(page);
 	/*
 	 * The peer may close an idle connection just before local teardown.
 	 * Only allow that ordering for a bounded interval. A truncated frame,

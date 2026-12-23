@@ -9,6 +9,9 @@
 struct dsm_request {
 	unsigned char requester;
 	unsigned char msg_sender;
+	/* Reuse padding so traditional page requests stay wire compatible. */
+	u16 offset;
+	u32 bytes;
 	gfn_t gfn;
 	unsigned char req_type;
 	bool is_smm;
@@ -62,10 +65,14 @@ extern bool kvm_dsm_dbg_verbose;
 #define ACC_USER_MASK    PT_USER_MASK
 #define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
 
+#define DSM_DMA_MAX SZ_64K
+#define DSM_FRAME_MAX (DSM_DMA_MAX + sizeof(struct dsm_request))
+#define DSM_SEND_COMPACT BIT(30)
+
 struct kvm_network_ops {
 	int (*send)(kconnection_t *, const char *, size_t, unsigned long,
 			const tx_add_t*);
-	int (*receive)(kconnection_t *, char *, unsigned long, tx_add_t*);
+	int (*receive)(kconnection_t *, char *, size_t, unsigned long, tx_add_t*);
 	// int (*send)(kconnection_t *, const char *, size_t, unsigned long,
 			// const uint32_t);
 	// int (*receive)(kconnection_t *, char *, unsigned long, uint32_t*);

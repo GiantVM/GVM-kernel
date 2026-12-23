@@ -1049,14 +1049,15 @@ static void build_krdma_send_output(const struct krdma_cb *cb,
  */
 /* rdma transaction->krdma interfaces. */
 static int build_krdma_recv_output(struct krdma_cb *cb,
-		krdma_recv_trans_t *trans, char *buffer, tx_add_t *tx_add)
+		krdma_recv_trans_t *trans, char *buffer, size_t capacity, tx_add_t *tx_add)
 {
 	size_t real_length = trans->length - (sizeof(tx_add_t) - sizeof(imm_t));
 
 	memcpy(tx_add, &trans->imm, sizeof(imm_t));
 	memcpy(((char *)tx_add) + sizeof(imm_t), trans->recv_buf + real_length,
 			sizeof(tx_add_t) - sizeof(imm_t));
-	memcpy(buffer, trans->recv_buf, real_length);
+	if (real_length <= capacity)
+		memcpy(buffer, trans->recv_buf, real_length);
 
 	trans->state = INVALID;
 
@@ -1069,7 +1070,7 @@ static int build_krdma_recv_output(struct krdma_cb *cb,
 	if (krdma_post_recv(cb) < 0)
 		return -STATE_ERROR;
 
-	return real_length;
+	return real_length <= capacity ? (int)real_length : -EMSGSIZE;
 }
 
 static int krdma_post_recv(struct krdma_cb *cb)
@@ -1097,7 +1098,8 @@ static int krdma_post_recv(struct krdma_cb *cb)
  * acceptance all receiving requests.
  * wr_id means which slot is used for transmission.
  */
-int krdma_receive(struct krdma_cb *cb, char *buffer, unsigned long flag,
+int krdma_receive(struct krdma_cb *cb, char *buffer, size_t capacity,
+		unsigned long flag,
 		tx_add_t *tx_add)
 {
 	int ret;
@@ -1125,7 +1127,7 @@ repoll:
 	}
 	/* Search in the buffer. */
 	if (search_recv_buf(cb, txid, &recv_trans, POLLED)) {
-		ret = build_krdma_recv_output(cb, recv_trans, buffer, tx_add);
+		ret = build_krdma_recv_output(cb, recv_trans, buffer, capacity, tx_add);
 		mutex_unlock(&cb->rlock);
 		// printk("%s: cb %p find 0x%x in buffer\n", __func__, cb, tx_add->txid);
 
@@ -1169,6 +1171,10 @@ repoll:
 		mutex_unlock(&cb->rlock);
 		BUG();
 	}
+	if (len < sizeof(tx_add_t) - sizeof(imm_t) || len > RDMA_RECV_BUF_LEN) {
+		mutex_unlock(&cb->rlock);
+		return -EPROTO;
+	}
 	build_polled_recv_trans(cb, imm, len, recv_trans);
 	recv_txid = recv_trans->txid;
 
@@ -1179,7 +1185,7 @@ repoll:
 	}
 	else {
 		/* My transaction ! */
-		ret = build_krdma_recv_output(cb, recv_trans, buffer, tx_add);
+		ret = build_krdma_recv_output(cb, recv_trans, buffer, capacity, tx_add);
 		// printk("%s: cb %p find my tx 0x%x\n", __func__, cb, tx_add->txid);
 	}
 
@@ -1219,6 +1225,10 @@ int krdma_send(struct krdma_cb *cb, const char *buffer, size_t length,
 	}
 	build_posted_send_trans(cb, txid, send_trans);
 
+	if (length > RDMA_SEND_BUF_LEN - (sizeof(tx_add_t) - sizeof(imm_t))) {
+		ret = -EMSGSIZE;
+		goto out_failed;
+	}
 	cb->send_trans_buf[slot].send_sge.length = length + (sizeof(tx_add_t) - sizeof(imm_t));
 	cb->send_trans_buf[slot].sq_wr.wr_id = tx_add->txid;
 	cb->send_trans_buf[slot].sq_wr.ex.imm_data = htonl(*(const uint32_t*)tx_add);

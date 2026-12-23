@@ -1222,6 +1222,12 @@ struct kvm_ppc_resize_hpt {
 /* One connected IRQ stream per peer, indexed by DSM node ID. */
 #define KVM_CAP_GVM_IRQ_LINKS 0x47564d03
 #define KVM_CAP_GVM_IRQ_APIC_BASE 0x47564d06
+#define KVM_CAP_GVM_DMA 0x47564d07
+/* Transient device buffers only. TRY_PIN returns EAGAIN without any pins
+ * when a staged transfer is needed. Release successful pins with KVM_DSM_MEMPIN.
+ */
+#define KVM_GVM_DMA_TRY_PIN _IOW(KVMIO, 0xe7, struct kvm_dsm_mempin)
+#define KVM_GVM_DMA_COPY _IOW(KVMIO, 0xe6, struct kvm_dsm_memcpy)
 struct kvm_gvm_irq_links {
 	__u32 nodes;
 	__u32 cpus;

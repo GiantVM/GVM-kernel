@@ -4706,6 +4706,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		r = !!kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA);
 		break;
 	case KVM_CAP_GVM_IOEVENTFD:
+	case KVM_CAP_GVM_DMA:
 	case KVM_CAP_GVM_IRQ_APIC_BASE:
 	case KVM_CAP_GVM_IRQ_LINKS:
 		r = IS_ENABLED(CONFIG_INET);

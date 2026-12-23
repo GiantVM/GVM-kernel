@@ -94,6 +94,10 @@ static void ktcp_fail(struct ktcp_cb *cb, int error)
 	kernel_sock_shutdown(cb->socket, SHUT_RDWR);
 }
 
+/* Ordinary page traffic keeps its original padded frame. Only negotiated
+ * DMA requests and their replies use length-delimited payloads.
+ */
+#define KTCP_COMPACT BIT_ULL(63)
 #define KTCP_BUFFER_SIZE (sizeof(struct ktcp_hdr) + PAGE_SIZE)
 
 static int __ktcp_send(struct socket *sock, const char *buffer, size_t length,
@@ -150,7 +154,11 @@ int ktcp_send(struct ktcp_cb *cb, const char *buffer, size_t length,
 	int ret;
 	struct ktcp_hdr hdr;
 	char *local_buffer;
-	if (length > PAGE_SIZE)
+	bool compact = flags & DSM_SEND_COMPACT;
+	size_t wire = compact ? sizeof(hdr) + length : KTCP_BUFFER_SIZE;
+
+	flags &= ~DSM_SEND_COMPACT;
+	if (length > (compact ? DSM_FRAME_MAX : PAGE_SIZE))
 		return -EMSGSIZE;
 	if (ktcp_lock_cancellable(&cb->slock))
 		return -ERESTARTSYS;
@@ -161,20 +169,22 @@ int ktcp_send(struct ktcp_cb *cb, const char *buffer, size_t length,
 	}
 	hdr.tx_add = *tx_add;
 	hdr.length = sizeof(hdr) + length;
-	local_buffer = kzalloc(KTCP_BUFFER_SIZE, GFP_KERNEL);
+	if (compact)
+		hdr.length |= KTCP_COMPACT;
+	local_buffer = kvzalloc(wire, GFP_KERNEL);
 	if (!local_buffer) {
 		mutex_unlock(&cb->slock);
 		return -ENOMEM;
 	}
 	memcpy(local_buffer, &hdr, sizeof(hdr));
 	memcpy(local_buffer + sizeof(hdr), buffer, length);
-	ret = __ktcp_send(cb->socket, local_buffer, KTCP_BUFFER_SIZE, flags | MSG_NOSIGNAL);
+	ret = __ktcp_send(cb->socket, local_buffer, wire, flags | MSG_NOSIGNAL);
 	if (ret < 0)
 		ktcp_fail(cb, ret);
 
-	kfree(local_buffer);
+	kvfree(local_buffer);
 	mutex_unlock(&cb->slock);
-	return ret < 0 ? ret : hdr.length;
+	return ret < 0 ? ret : (int)(sizeof(hdr) + length);
 }
 
 static bool search_recv_buf(struct ktcp_cb *cb, uint16_t txid, ktcp_msg_t *msg)
@@ -208,15 +218,19 @@ static bool insert_into_recv_buf(struct ktcp_cb *cb, ktcp_msg_t msg)
 	return false;
 }
 
-static int build_ktcp_recv_output(ktcp_msg_t msg, char *buffer, tx_add_t *tx_add)
+static int build_ktcp_recv_output(ktcp_msg_t msg, char *buffer, size_t capacity, tx_add_t *tx_add)
 {
 	size_t real_length;
 	struct ktcp_hdr hdr;
 	memcpy(&hdr, (char *)msg.recv_buf, sizeof(struct ktcp_hdr));
 	real_length = hdr.length - sizeof(struct ktcp_hdr);
+	if (real_length > capacity) {
+		kvfree(msg.recv_buf);
+		return -EMSGSIZE;
+	}
 	memcpy(buffer, (char *)msg.recv_buf + sizeof(struct ktcp_hdr), real_length);
 	*tx_add = hdr.tx_add;
-	kfree(msg.recv_buf);
+	kvfree(msg.recv_buf);
 	return real_length;
 }
 
@@ -272,7 +286,8 @@ read_again:
 	return len;
 }
 
-int ktcp_receive(struct ktcp_cb *cb, char *buffer, unsigned long flags,
+int ktcp_receive(struct ktcp_cb *cb, char *buffer, size_t capacity,
+		unsigned long flags,
 		tx_add_t *tx_add)
 {
 	struct ktcp_hdr hdr;
@@ -280,6 +295,8 @@ int ktcp_receive(struct ktcp_cb *cb, char *buffer, unsigned long flags,
 	ktcp_msg_t msg;
 	uint32_t usec_sleep = 0;
 	char *local_buffer;
+	size_t payload;
+	bool compact;
 
 	BUG_ON(cb == NULL || buffer == NULL || tx_add == NULL);
 
@@ -294,43 +311,43 @@ repoll:
 		goto out;
 	}
 	if (search_recv_buf(cb, tx_add->txid, &msg)){
-		ret = build_ktcp_recv_output(msg, buffer, tx_add);
+		ret = build_ktcp_recv_output(msg, buffer, capacity, tx_add);
 		mutex_unlock(&cb->rlock);
 		return ret;
 	}
-	local_buffer = kmalloc(KTCP_BUFFER_SIZE, GFP_KERNEL);
-	if (!local_buffer) {
-		ret = -ENOMEM;
-		goto out;
+	ret = __ktcp_receive(cb->socket, (char *)&hdr, sizeof(hdr),
+			     flags | SOCK_NONBLOCK);
+	if (ret == -EAGAIN && !ktcp_stopping()) {
+		mutex_unlock(&cb->rlock);
+		usec_sleep = min(usec_sleep + 1, 1000U);
+		usleep_range(usec_sleep, usec_sleep);
+		if (ktcp_lock_cancellable(&cb->rlock))
+			return -ERESTARTSYS;
+		goto repoll;
 	}
-	ret = __ktcp_receive(cb->socket, local_buffer, KTCP_BUFFER_SIZE,
-			flags | SOCK_NONBLOCK);
 	if (ret < 0) {
-		if (ret == -EAGAIN && !ktcp_stopping()) {
-			mutex_unlock(&cb->rlock);
-			usec_sleep = (usec_sleep + 1) > 1000 ? 1000 : (usec_sleep + 1);
-			usleep_range(usec_sleep, usec_sleep);
-			if (ktcp_lock_cancellable(&cb->rlock)) {
-				kfree(local_buffer);
-				return -ERESTARTSYS;
-			}
-			kfree(local_buffer);
-			goto repoll;
-		}
-		kfree(local_buffer);
 		if (ret == -ENODATA && tx_add->txid != 0xFF)
 			ret = -EPIPE;
-		if (ret != -ENODATA && ret != -ERESTARTSYS)
-			pr_err("%s: receive failed: %d\n", __func__, ret);
 		goto out;
 	}
-	usec_sleep = 0;
-	memcpy(&hdr, local_buffer, sizeof(hdr));
-	if (ret != KTCP_BUFFER_SIZE || hdr.length < sizeof(hdr) ||
-	    hdr.length > KTCP_BUFFER_SIZE ||
-	    (tx_add->txid == 0xFF &&
-	     hdr.length != sizeof(hdr) + sizeof(struct dsm_request))) {
-		kfree(local_buffer);
+	compact = hdr.length & KTCP_COMPACT;
+	hdr.length &= ~KTCP_COMPACT;
+	if (hdr.length < sizeof(hdr) ||
+	    hdr.length > sizeof(hdr) + (compact ? DSM_FRAME_MAX : PAGE_SIZE)) {
+		ret = -EPROTO;
+		goto out;
+	}
+	payload = compact ? hdr.length - sizeof(hdr) : PAGE_SIZE;
+	local_buffer = kvmalloc(sizeof(hdr) + payload, GFP_KERNEL);
+	if (!local_buffer) {
+		/* The header has been consumed, so the stream cannot be reused. */
+		ret = -EIO;
+		goto out;
+	}
+	memcpy(local_buffer, &hdr, sizeof(hdr));
+	ret = __ktcp_receive(cb->socket, local_buffer + sizeof(hdr), payload, 0);
+	if (ret != payload) {
+		kvfree(local_buffer);
 		ret = -EPROTO;
 		goto out;
 	}
@@ -339,7 +356,7 @@ repoll:
 	if (hdr.tx_add.txid != tx_add->txid && tx_add->txid != 0xFF){
 		while(!insert_into_recv_buf(cb, msg)){
 			if (ktcp_stopping()) {
-				kfree(local_buffer);
+				kvfree(local_buffer);
 				ret = -ERESTARTSYS;
 				goto out;
 			}
@@ -347,7 +364,7 @@ repoll:
 			usec_sleep = (usec_sleep + 1) > 1000 ? 1000 : (usec_sleep + 1);
 			usleep_range(usec_sleep, usec_sleep);
 			if (ktcp_lock_cancellable(&cb->rlock)) {
-				kfree(local_buffer);
+				kvfree(local_buffer);
 				ktcp_fail(cb, -ERESTARTSYS);
 				return -ERESTARTSYS;
 			}
@@ -356,13 +373,13 @@ repoll:
 		goto repoll;
 	}
 	else{
-		build_ktcp_recv_output(msg, buffer, tx_add);
+		ret = build_ktcp_recv_output(msg, buffer, capacity, tx_add);
 	}
 out:
 	if (ret < 0 && ret != -EAGAIN && ret != -ENOMEM)
 		ktcp_fail(cb, ret);
 	mutex_unlock(&cb->rlock);
-	return ret < 0 ? ret : hdr.length - sizeof(struct ktcp_hdr);
+	return ret;
 }
 
 static int ktcp_create_cb(struct ktcp_cb **cbp)
@@ -553,7 +570,7 @@ int ktcp_release(struct ktcp_cb *conn_cb)
 
 	sock_release(conn_cb->socket);
 	for (int i = 0; i < KTCP_RECV_BUF_SIZE; i++)
-		kfree(conn_cb->recv_trans_buf[i].recv_buf);
+		kvfree(conn_cb->recv_trans_buf[i].recv_buf);
 	kfree(conn_cb);
 	return SUCCESS;
 }

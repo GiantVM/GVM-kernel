@@ -1,6 +1,8 @@
 #ifndef ARCH_X86_KVM_IVY_H
 #define ARCH_X86_KVM_IVY_H
 
+int ivy_dma_copy(struct kvm *kvm, unsigned long hva, void __user *buf,
+		 size_t len, bool write);
 void clean_couter(void);
 int ivy_kvm_dsm_handle_req(void *data);
 int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,

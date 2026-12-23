@@ -937,6 +937,87 @@ out:
 	return ret;
 }
 
+/*
+ * Transient DMA mappings may use a direct pointer only if the whole range
+ * is already exclusive here. No partial pin survives a miss. Do not hold
+ * the VM-wide DSM mutex while the device or a remote worker runs.
+ */
+static int dma_try_pin(struct kvm *kvm, const struct kvm_dsm_mempin *pin)
+{
+	unsigned long hva = pin->host_virt_addr, bytes = pin->length;
+	hfn_t first = hva >> PAGE_SHIFT;
+	struct kvm_dsm_memory_slot *slot;
+	unsigned long i, pages;
+	int idx, ret = -EAGAIN;
+
+	if (current->mm != kvm->mm || !kvm->arch.dsm_enabled ||
+	    !bytes || pin->unpin || !access_ok((void __user *)hva, bytes))
+		return -EINVAL;
+	pages = DIV_ROUND_UP(offset_in_page(hva) + bytes, PAGE_SIZE);
+	idx = srcu_read_lock(&kvm->srcu);
+	slot = vfn_to_hvaslot(kvm, first);
+	if (!slot || pages > slot->npages - (first - slot->base_vfn)) {
+		ret = -EXDEV;
+		goto out;
+	}
+	for (i = 0; i < pages; i++) {
+		hfn_t vfn = first + i;
+		struct kvm_dsm_info *info = &slot->vfn_dsm_state[vfn - slot->base_vfn];
+
+		if (!mutex_trylock(&info->lock)) {
+			ret = -EXDEV;
+			goto rollback;
+		}
+		if (!dsm_is_modified(slot, vfn) || !dsm_is_owner(slot, vfn)) {
+			if ((info->state >> DSM_STATE_SHIFT) == kvm->arch.dsm_id)
+				ret = -EXDEV;
+			mutex_unlock(&info->lock);
+			goto rollback;
+		}
+		dsm_pin(slot, vfn, pin->write);
+		mutex_unlock(&info->lock);
+	}
+	ret = 0;
+	goto out;
+rollback:
+	while (i)
+		dsm_unpin(slot, first + --i, pin->write);
+out:
+	srcu_read_unlock(&kvm->srcu, idx);
+	return ret;
+}
+
+static int dma_copy_range(struct kvm *kvm, const struct kvm_dsm_memcpy *copy)
+{
+	unsigned long hva = copy->host_virt_addr;
+	unsigned long buf = copy->userspace_addr, left = copy->length;
+
+	if (current->mm != kvm->mm || !kvm->arch.dsm_enabled ||
+	    !access_ok((void __user *)hva, left) ||
+	    !access_ok((void __user *)buf, left))
+		return -EINVAL;
+
+	while (left) {
+		size_t n = min_t(size_t, left, DSM_DMA_MAX);
+		int idx = srcu_read_lock(&kvm->srcu);
+		int ret = ivy_dma_copy(kvm, hva, (void __user *)buf, n, copy->write);
+
+		srcu_read_unlock(&kvm->srcu, idx);
+		/* Only a definite decline is replayable. Transport errors and
+		 * partial writes must propagate to the device.
+		 */
+		if (ret > 0)
+			ret = kvm_dsm_memcpy(kvm, hva, buf, n, copy->write);
+		if (ret)
+			return ret < 0 ? ret : -EFAULT;
+		hva += n;
+		buf += n;
+		left -= n;
+	}
+	return 0;
+}
+
+
 extern int exit_flag;
 
 /*
@@ -1077,6 +1158,20 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 			gvm_inhibit_apicv(kvm);
 		mutex_unlock(&kvm->arch.dsm_lock);
 		return r;
+	}
+	case KVM_GVM_DMA_TRY_PIN: {
+		struct kvm_dsm_mempin pin;
+
+		if (copy_from_user(&pin, argp, sizeof(pin)))
+			return -EFAULT;
+		return dma_try_pin(kvm, &pin);
+	}
+	case KVM_GVM_DMA_COPY: {
+		struct kvm_dsm_memcpy copy;
+
+		if (copy_from_user(&copy, argp, sizeof(copy)))
+			return -EFAULT;
+		return dma_copy_range(kvm, &copy);
 	}
 	case KVM_DSM_MEMCPY: {
 		struct kvm_dsm_memcpy cpy;

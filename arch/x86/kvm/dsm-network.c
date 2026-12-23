@@ -10,9 +10,10 @@ static int ktcp_op_send(kconnection_t *c, const char *b, size_t n, unsigned long
 {
 	return ktcp_send(c, b, n, flags, tx);
 }
-static int ktcp_op_receive(kconnection_t *c, char *b, unsigned long flags, tx_add_t *tx)
+static int ktcp_op_receive(kconnection_t *c, char *b, size_t capacity,
+		unsigned long flags, tx_add_t *tx)
 {
-	return ktcp_receive(c, b, flags, tx);
+	return ktcp_receive(c, b, capacity, flags, tx);
 }
 static int ktcp_op_connect(const char *h, const char *p, kconnection_t **out)
 {
@@ -58,9 +59,10 @@ static int krdma_op_send(kconnection_t *c, const char *b, size_t n, unsigned lon
 {
 	return krdma_send(c, b, n, flags, tx);
 }
-static int krdma_op_receive(kconnection_t *c, char *b, unsigned long flags, tx_add_t *tx)
+static int krdma_op_receive(kconnection_t *c, char *b, size_t capacity,
+		unsigned long flags, tx_add_t *tx)
 {
-	return krdma_receive(c, b, flags, tx);
+	return krdma_receive(c, b, capacity, flags, tx);
 }
 static int krdma_op_connect(const char *h, const char *p, kconnection_t **out)
 {

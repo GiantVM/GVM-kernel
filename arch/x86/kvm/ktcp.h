@@ -29,7 +29,8 @@ typedef uint32_t extent_t;
 int ktcp_send(struct ktcp_cb *cb, const char *buffer, size_t length,
 		unsigned long flags, const tx_add_t *tx_add);
 
-int ktcp_receive(struct ktcp_cb *cb, char *buffer, unsigned long flags,
+int ktcp_receive(struct ktcp_cb *cb, char *buffer, size_t capacity,
+		unsigned long flags,
 		tx_add_t *tx_add);
 
 int ktcp_connect(const char *host, const char *port, struct ktcp_cb **conn_cb);
