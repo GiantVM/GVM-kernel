@@ -3,7 +3,7 @@
 #define KVM_X86_GVM_IRQ_H
 #include <linux/kvm_host.h>
 struct dest_map;
-int gvm_irq_attach(struct kvm *kvm, void __user *arg);
+int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma);
 void gvm_irq_stop(struct kvm *kvm);
 void gvm_irq_free(struct kvm *kvm);
 void gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val);

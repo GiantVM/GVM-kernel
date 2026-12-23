@@ -10,6 +10,7 @@
 #include "lapic.h"
 #include "ioapic.h"
 #include "gvm-irq.h"
+#include "gvm-irq-rdma.h"
 
 enum { INJECT = 1, EOI, IO_READ, IO_WRITE, IO_REPLY, APIC_STATE };
 struct irq_msg {
@@ -22,6 +23,8 @@ struct irq_msg {
 struct irq_peer {
 	struct kvm *kvm;
 	struct socket *sock;
+	struct gvm_irq_rdma *rdma;
+	u64 sent, received;
 	struct task_struct *tx, *rx;
 	spinlock_t lock;
 	wait_queue_head_t wait;
@@ -60,7 +63,7 @@ static int enqueue(struct irq_peer *p, struct irq_msg *m)
 {
 	if (READ_ONCE(p->stopping))
 		return -ESHUTDOWN;
-	if (!p->sock || READ_ONCE(p->failed) ||
+	if ((!p->sock && !p->rdma) || READ_ONCE(p->failed) ||
 	    !kfifo_in_spinlocked(&p->queue, m, 1, &p->lock)) {
 		fail_link(p);
 		return -EIO;
@@ -251,6 +254,9 @@ static int transfer(struct irq_peer *p, struct irq_msg *m, bool tx)
 {
 	struct kvec v = { .iov_base = m, .iov_len = sizeof(*m) };
 
+	if (p->rdma)
+		return gvm_irq_rdma_transfer(p->rdma, m, sizeof(*m), tx);
+
 	while (v.iov_len) {
 		struct msghdr h = { .msg_flags = MSG_NOSIGNAL };
 		int n = tx ? kernel_sendmsg(p->sock, &h, &v, 1, v.iov_len) :
@@ -283,7 +289,10 @@ static int irq_worker(void *arg)
 		ret = transfer(p, &m, tx);
 		if (ret)
 			break;
-		if (!tx) {
+		if (tx) {
+			p->sent++;
+		} else {
+			p->received++;
 			idx = srcu_read_lock(&p->kvm->srcu);
 			ret = receive_irq(p, &m);
 			srcu_read_unlock(&p->kvm->srcu, idx);
@@ -311,6 +320,8 @@ static void release_links(struct gvm_irq_router *r)
 		struct irq_peer *p = &r->peer[i];
 
 		WRITE_ONCE(p->stopping, true);
+		if (p->rdma)
+			gvm_irq_rdma_stop(p->rdma);
 		if (p->sock && (p->rx || p->tx))
 			kernel_sock_shutdown(p->sock, SHUT_RDWR);
 	}
@@ -327,6 +338,11 @@ static void release_links(struct gvm_irq_router *r)
 		}
 		if (p->sock)
 			sockfd_put(p->sock);
+		if (p->rdma)
+			gvm_irq_rdma_free(p->rdma);
+		if (p->sent || p->received)
+			pr_info("kvm-gvm: IRQ peer=%d transport=%s sent=%llu received=%llu\n",
+				p->id, p->rdma ? "rdma" : "tcp", p->sent, p->received);
 		kfifo_free(&p->queue);
 	}
 }
@@ -354,13 +370,15 @@ static int make_worker(struct irq_peer *p, struct task_struct **worker,
 	return 0;
 }
 
-int gvm_irq_attach(struct kvm *kvm, void __user *arg)
+int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 {
 	struct kvm_gvm_irq_links cfg;
 	struct gvm_irq_router *r;
 	int fds[DSM_MAX_INSTANCES], i, ret;
 	u32 *ids;
 
+	if (rdma && kvm->arch.dsm_transport != KVM_DSM_TRANSPORT_RDMA)
+		return -EINVAL;
 	if (copy_from_user(&cfg, arg, sizeof(cfg)))
 		return -EFAULT;
 	if (!kvm->arch.dsm_enabled || kvm->arch.gvm_irqs ||
@@ -413,6 +431,19 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg)
 		    p->sock->sk->sk_protocol != IPPROTO_TCP ||
 		    READ_ONCE(p->sock->sk->sk_state) != TCP_ESTABLISHED)
 			goto fail;
+		if (rdma) {
+			struct gvm_irq_rdma *link;
+
+			link = gvm_irq_rdma_open(p->sock, kvm->arch.dsm_id < i,
+						 sizeof(struct irq_msg));
+			if (IS_ERR(link)) {
+				ret = PTR_ERR(link);
+				goto fail;
+			}
+			p->rdma = link;
+			sockfd_put(p->sock);
+			p->sock = NULL;
+		}
 		ret = kfifo_alloc(&p->queue, 4096, GFP_KERNEL);
 		if (ret)
 			goto fail;

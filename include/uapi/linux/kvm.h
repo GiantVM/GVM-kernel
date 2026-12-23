@@ -1228,6 +1228,9 @@ struct kvm_gvm_irq_links {
 	__aligned_u64 apic_ids;
 };
 #define KVM_GVM_IRQ_LINKS _IOW(KVMIO, 0xeb, struct kvm_gvm_irq_links)
+/* FDs are bootstrap-only for the RDMA variant. */
+#define KVM_CAP_GVM_IRQ_RDMA 0x47564d04
+#define KVM_GVM_IRQ_RDMA_LINKS _IOW(KVMIO, 0xea, struct kvm_gvm_irq_links)
 
 /* Returns host TSC kHz when fine-grained scaling is available. */
 #define KVM_CAP_GVM_TSC 0x47564d02

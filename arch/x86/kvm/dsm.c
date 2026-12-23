@@ -1007,9 +1007,10 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 	int r;
 
 	switch (ioctl) {
+	case KVM_GVM_IRQ_RDMA_LINKS:
 	case KVM_GVM_IRQ_LINKS:
 		mutex_lock(&kvm->arch.dsm_lock);
-		r = gvm_irq_attach(kvm, argp);
+		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
 		mutex_unlock(&kvm->arch.dsm_lock);
 		return r;
 	case KVM_GVM_SHM_ENABLE: {

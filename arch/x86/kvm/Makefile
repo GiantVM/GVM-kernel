@@ -29,7 +29,7 @@ kvm-$(CONFIG_INET) += ktcp.o
 ifneq ($(filter y $(CONFIG_KVM),$(CONFIG_INFINIBAND)),)
 ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)
 ccflags-y += -DGVM_HAVE_RDMA
-kvm-y += krdma.o
+kvm-y += krdma.o gvm-irq-rdma.o
 endif
 endif
 
