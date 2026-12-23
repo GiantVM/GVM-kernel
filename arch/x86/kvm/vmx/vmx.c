@@ -64,6 +64,7 @@
 #include "vmcs.h"
 #include "vmcs12.h"
 #include "vmx.h"
+#include "../gvm-time.h"
 #include "x86.h"
 #include "smm.h"
 
@@ -94,7 +95,7 @@ bool __read_mostly enable_unrestricted_guest = 1;
 module_param_named(unrestricted_guest,
 			enable_unrestricted_guest, bool, S_IRUGO);
 
-bool __read_mostly enable_ept_ad_bits = 1;
+bool __read_mostly enable_ept_ad_bits = 0;
 module_param_named(eptad, enable_ept_ad_bits, bool, S_IRUGO);
 
 static bool __read_mostly emulate_invalid_guest_state = true;
@@ -122,7 +123,7 @@ module_param_named(pml, enable_pml, bool, S_IRUGO);
 static bool __read_mostly error_on_inconsistent_vmcs_config = true;
 module_param(error_on_inconsistent_vmcs_config, bool, 0444);
 
-static bool __read_mostly dump_invalid_vmcs = 0;
+static bool __read_mostly dump_invalid_vmcs = 1;
 module_param(dump_invalid_vmcs, bool, 0644);
 
 #define MSR_BITMAP_MODE_X2APIC		1
@@ -3645,6 +3646,7 @@ static void vmx_get_gdt(struct kvm_vcpu *vcpu, struct desc_ptr *dt)
 
 static void vmx_set_gdt(struct kvm_vcpu *vcpu, struct desc_ptr *dt)
 {
+	printk("id %d entering vmx_set_gdt, *dt={.size=%llx, .address=%lx}\n", vcpu->vcpu_id, (u64)(dt->size), dt->address);
 	vmcs_write32(GUEST_GDTR_LIMIT, dt->size);
 	vmcs_writel(GUEST_GDTR_BASE, dt->address);
 }
@@ -4916,6 +4918,8 @@ static void vmx_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
 
 static void vmx_enable_irq_window(struct kvm_vcpu *vcpu)
 {
+	// if (vcpu->vcpu_id > 0)
+	// 	printk("id %d enable_irq_window\n", vcpu->vcpu_id);
 	exec_controls_setbit(to_vmx(vcpu), CPU_BASED_INTR_WINDOW_EXITING);
 }
 
@@ -5351,10 +5355,64 @@ static __always_inline int handle_external_interrupt(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
+static void print_kvm_segment(struct kvm_segment *seg);
+
+static void print_kvm_segment(struct kvm_segment *seg)
+{
+    printk("kvm_segment:\n");
+    printk("  Base: 0x%llx\n", seg->base);
+    printk("  Limit: 0x%x\n", seg->limit);
+    printk("  Selector: 0x%x\n", seg->selector);
+    printk("  Type: 0x%x\n", seg->type);
+    printk("  S (System Segment): 0x%x\n", seg->s);
+    printk("  DPL (Descriptor Privilege Level): 0x%x\n", seg->dpl);
+    printk("  P (Present): 0x%x\n", seg->present);
+    printk("  AVL (Available): 0x%x\n", seg->avl);
+    printk("  L (64-bit Segment): 0x%x\n", seg->l);
+    printk("  DB (Default Big): 0x%x\n", seg->db);
+    printk("  G (Granularity): 0x%x\n", seg->g);
+    printk("  Unusable: 0x%x\n", seg->unusable);
+	printk("  padding: 0x%x\n", seg->padding);
+}
+
+
 static int handle_triple_fault(struct kvm_vcpu *vcpu)
 {
 	vcpu->run->exit_reason = KVM_EXIT_SHUTDOWN;
 	vcpu->mmio_needed = 0;
+	printk("KVM: triple_fault id %d\n", vcpu->vcpu_id);
+	for(int i = 0; i < NR_VCPU_REGS; i++) {
+		printk( "  regs[%d]: 0x%lx\n", i, vcpu->arch.regs[i]);
+	}
+	printk( "  regs_avail: 0x%x\n", vcpu->arch.regs_avail);
+	printk( "  regs_dirty: 0x%x\n", vcpu->arch.regs_dirty);
+	printk( "  cr0: 0x%lx\n", vcpu->arch.cr0);
+	printk( "  cr0_guest_owned_bits: 0x%lx\n", vcpu->arch.cr0_guest_owned_bits);
+	printk( "  cr2: 0x%lx\n", vcpu->arch.cr2);
+	printk( "  cr3: 0x%lx\n", vcpu->arch.cr3);
+	printk( "  cr4: 0x%lx\n", vcpu->arch.cr4);
+	printk( "  cr4_guest_owned_bits: 0x%lx\n", vcpu->arch.cr4_guest_owned_bits);
+	printk( "  cr4_guest_rsvd_bits: 0x%lx\n", vcpu->arch.cr4_guest_rsvd_bits);
+	printk( "  cr8: 0x%lx\n", vcpu->arch.cr8);
+	printk( "  host_pkru: 0x%x\n", vcpu->arch.host_pkru);
+	printk( "  pkru: 0x%x\n", vcpu->arch.pkru);
+	printk( "  hflags: 0x%x\n", vcpu->arch.hflags);
+	printk( "  efer: 0x%llx\n", vcpu->arch.efer);
+	printk( "  apic_base: 0x%llx\n", vcpu->arch.apic_base);
+	printk( "  load_eoi_exitmap_pending: %d\n", vcpu->arch.load_eoi_exitmap_pending);
+	printk( "  apic_attention: 0x%lx\n", vcpu->arch.apic_attention);
+	printk( "  apic_arb_prio: %d\n", vcpu->arch.apic_arb_prio);
+	printk( "  mp_state: %d\n", vcpu->arch.mp_state);
+	struct desc_ptr dt;
+	vmx_get_gdt(vcpu, &dt);
+	printk( "  GDT size %x address %lx\n", dt.size, dt.address);
+	printk( "End of vcpu_arch state id %d\n", vcpu->vcpu_id);
+	struct kvm_segment cs;
+	for (int i = 0; i <= 7; i++) {
+		kvm_get_segment(vcpu, &cs, i);
+		printk("vcpu_id %d Segment_reg %d\n", vcpu->vcpu_id, i);
+		print_kvm_segment(&cs);
+	}
 	return 0;
 }
 
@@ -5669,6 +5727,7 @@ static int handle_apic_eoi_induced(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
+
 static int handle_apic_write(struct kvm_vcpu *vcpu)
 {
 	unsigned long exit_qualification = vmx_get_exit_qual(vcpu);
@@ -5791,10 +5850,24 @@ static int handle_ept_violation(struct kvm_vcpu *vcpu)
 	 * would also use advanced VM-exit information for EPT violations to
 	 * reconstruct the page fault error code.
 	 */
-	if (unlikely(allow_smaller_maxphyaddr && kvm_vcpu_is_illegal_gpa(vcpu, gpa)))
-		return kvm_emulate_instruction(vcpu, 0);
 
-	return kvm_mmu_page_fault(vcpu, gpa, error_code, NULL, 0);
+	unsigned long kvm_rip = kvm_rip_read(vcpu);
+
+	if (unlikely(allow_smaller_maxphyaddr && kvm_vcpu_is_illegal_gpa(vcpu, gpa))) {
+		if (kvm_rip == 0x99ff2 || kvm_rip == 0x99ff5) {
+			printk ("KVM: rip %lx Illegal_GPA %llx vcpu_id %d\n", kvm_rip, gpa, vcpu->vcpu_id);
+		}
+		return kvm_emulate_instruction(vcpu, 0);
+	}
+
+
+	int ret = kvm_mmu_page_fault(vcpu, gpa, error_code, NULL, 0);
+	
+	if (vcpu->run->exit_reason == KVM_EXIT_DSM_SEND_IRQ) {
+		return 0;
+	}
+
+	return ret;
 }
 
 static int handle_ept_misconfig(struct kvm_vcpu *vcpu)
@@ -6405,6 +6478,10 @@ void dump_vmcs(struct kvm_vcpu *vcpu)
 		       vmcs_read16(VIRTUAL_PROCESSOR_ID));
 }
 
+
+static atomic_t debug_book[80] = {0};
+static atomic_t apic_conunt = {0};
+
 /*
  * The guest has exited.  See if we can fix it or if we need userspace
  * assistance.
@@ -6415,6 +6492,13 @@ static int __vmx_handle_exit(struct kvm_vcpu *vcpu, fastpath_t exit_fastpath)
 	union vmx_exit_reason exit_reason = vmx->exit_reason;
 	u32 vectoring_info = vmx->idt_vectoring_info;
 	u16 exit_handler_index;
+	if (atomic_xchg(&debug_book[exit_reason.basic], 1) == 0) {
+		printk("giantvm debug vm exit reason: %d\n", exit_reason.basic);
+	}
+	if (exit_reason.basic == EXIT_REASON_APIC_WRITE) {
+		atomic_inc(&apic_conunt);
+		printk("vm_exit apic write count:%d\n", atomic_read(&apic_conunt));
+	}
 
 	/*
 	 * Flush logged GPAs PML buffer, this will make dirty_bitmap more
@@ -7252,9 +7336,13 @@ static noinstr void vmx_vcpu_enter_exit(struct kvm_vcpu *vcpu,
 	if (vcpu->arch.cr2 != native_read_cr2())
 		native_write_cr2(vcpu->arch.cr2);
 
+	gpa_t gpa;
+	gpa = vmcs_read64(GUEST_PHYSICAL_ADDRESS);
+	// if (vcpu->vcpu_id > 0) 
+	// 	printk("KVM: vcpu %d vmx_vcpu_enter_exit gpa %llx flag %d\n", vcpu->vcpu_id, gpa, flags);
+
 	vmx->fail = __vmx_vcpu_run(vmx, (unsigned long *)&vcpu->arch.regs,
 				   flags);
-
 	vcpu->arch.cr2 = native_read_cr2();
 	vcpu->arch.regs_avail &= ~VMX_REGS_LAZY_LOAD_SET;
 
@@ -7268,6 +7356,11 @@ static noinstr void vmx_vcpu_enter_exit(struct kvm_vcpu *vcpu,
 	}
 
 	vmx->exit_reason.full = vmcs_read32(VM_EXIT_REASON);
+
+	gpa = vmcs_read64(GUEST_PHYSICAL_ADDRESS);
+	// if (vcpu->vcpu_id > 0) 
+	// 	printk("KVM: vcpu %d vmx_vcpu_enter_exit exit_reason 0x%x gpa %llx rip %lx rsp %lx\n", vcpu->vcpu_id, vmx->exit_reason.full, gpa, vmcs_readl(GUEST_RIP), vmcs_readl(GUEST_RSP));		
+
 	if (likely(!vmx->exit_reason.failed_vmentry))
 		vmx->idt_vectoring_info = vmcs_read32(IDT_VECTORING_INFO_FIELD);
 
@@ -7306,6 +7399,8 @@ static fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu)
 		vmx->exit_qualification = ENTRY_FAIL_DEFAULT;
 		kvm_register_mark_available(vcpu, VCPU_EXREG_EXIT_INFO_2);
 		vmx->exit_intr_info = 0;
+
+		printk("KVM: Invalid guest state detected id %d\n", vcpu->vcpu_id);
 		return EXIT_FASTPATH_NONE;
 	}
 
@@ -7326,6 +7421,57 @@ static fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu)
 		vmcs_writel(GUEST_RSP, vcpu->arch.regs[VCPU_REGS_RSP]);
 	if (kvm_register_is_dirty(vcpu, VCPU_REGS_RIP))
 		vmcs_writel(GUEST_RIP, vcpu->arch.regs[VCPU_REGS_RIP]);
+	
+	// if ((kvm_register_is_dirty(vcpu, VCPU_REGS_RSP) || kvm_register_is_dirty(vcpu, VCPU_REGS_RIP)) && vcpu->vcpu_id > 0) {
+	// 	printk("KVM: vcpu %d dirty rsp %lx rip %lx\n", vcpu->vcpu_id, vcpu->arch.regs[VCPU_REGS_RSP], vcpu->arch.regs[VCPU_REGS_RIP]);
+	// }
+
+	if (vcpu->arch.regs[VCPU_REGS_RIP] == 0x99ff5)	{
+		printk( "KVM vcpu_arch state %d\n", vcpu->vcpu_id);
+		dump_vmcs(vcpu);
+		//for(int i = 0; i < NR_VCPU_REGS; i++) {
+		//	printk( "  regs[%d]: 0x%lx\n", i, vcpu->arch.regs[i]);
+		//}
+	    //printk( "  regs_avail: 0x%x\n", vcpu->arch.regs_avail);
+    	//printk( "  regs_dirty: 0x%x\n", vcpu->arch.regs_dirty);
+    	//printk( "  cr0: 0x%lx\n", vcpu->arch.cr0);
+    	//printk( "  cr0_guest_owned_bits: 0x%lx\n", vcpu->arch.cr0_guest_owned_bits);
+    	//printk( "  cr2: 0x%lx\n", vcpu->arch.cr2);
+    	//printk( "  cr3: 0x%lx\n", vcpu->arch.cr3);
+    	//printk( "  cr4: 0x%lx\n", vcpu->arch.cr4);
+    	//printk( "  cr4_guest_owned_bits: 0x%lx\n", vcpu->arch.cr4_guest_owned_bits);
+    	//printk( "  cr4_guest_rsvd_bits: 0x%lx\n", vcpu->arch.cr4_guest_rsvd_bits);
+    	//printk( "  cr8: 0x%lx\n", vcpu->arch.cr8);
+    	//printk( "  host_pkru: 0x%x\n", vcpu->arch.host_pkru);
+    	//printk( "  pkru: 0x%x\n", vcpu->arch.pkru);
+    	//printk( "  hflags: 0x%x\n", vcpu->arch.hflags);
+    	//printk( "  efer: 0x%llx\n", vcpu->arch.efer);
+    	//printk( "  apic_base: 0x%llx\n", vcpu->arch.apic_base);
+    	//printk( "  load_eoi_exitmap_pending: %d\n", vcpu->arch.load_eoi_exitmap_pending);
+    	//printk( "  apic_attention: 0x%lx\n", vcpu->arch.apic_attention);
+    	//printk( "  apic_arb_prio: %d\n", vcpu->arch.apic_arb_prio);
+    	//printk( "  mp_state: %d\n", vcpu->arch.mp_state);
+		//struct desc_ptr dt;
+		//vmx_get_gdt(vcpu, &dt);
+		//printk( "  GDT size %x address %lx\n", dt.size, dt.address);
+    	printk( "End of vcpu_arch state id %d\n", vcpu->vcpu_id);
+
+		// struct kvm_segment cs;
+		// for (int i = 0; i <= 7; i++) {
+		// 	kvm_get_segment(vcpu, &cs, i);
+		// 	printk("vcpu_id %d Segment_reg %d\n", vcpu->vcpu_id, i);
+		// 	print_kvm_segment(&cs);
+		// }
+		// for (int idx = 0; idx < 7; ++idx) {
+		// 	u8 tmp[16];
+		// 	kvm_read_guest(vcpu->kvm, dt.address + idx * 0x10, tmp, 16);
+		// 	printk("dt+0x%x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		// 		idx * 16,
+		// 		tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7],
+		// 		tmp[8], tmp[9], tmp[10], tmp[11], tmp[12], tmp[13], tmp[14], tmp[15]);
+		// }
+	}
+
 	vcpu->arch.regs_dirty = 0;
 
 	/*

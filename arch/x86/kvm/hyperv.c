@@ -793,10 +793,14 @@ static int synic_deliver_msg(struct kvm_vcpu_hv_synic *synic, u32 sint,
 	 * is only called in vcpu context so the entire update is atomic from
 	 * guest POV and thus the exact order here doesn't matter.
 	 */
+	struct kvm_memory_slot *slot;
+	if ((r = kvm_dsm_vcpu_acquire_page(vcpu, &slot, msg_page_gfn, false)) < 0)
+		return r;
 	r = kvm_vcpu_read_guest_page(vcpu, msg_page_gfn, &hv_hdr.message_type,
 				     msg_off + offsetof(struct hv_message,
 							header.message_type),
 				     sizeof(hv_hdr.message_type));
+	kvm_dsm_vcpu_release_page(vcpu, slot, msg_page_gfn);
 	if (r < 0)
 		return r;
 
@@ -1200,7 +1204,7 @@ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 	gfn = hv->hv_tsc_page >> HV_X64_MSR_TSC_REFERENCE_ADDRESS_SHIFT;
 	if (kvm_dsm_acquire(kvm, &slots, gfn_to_gpa(gfn),
 				sizeof(hv->tsc_ref), true) < 0)
-	return;
+		goto out_unlock;
 	/*
 	 * Because the TSC parameters only vary when there is a
 	 * change in the master clock, do not bother with caching.

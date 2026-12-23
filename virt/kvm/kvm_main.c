@@ -483,6 +483,13 @@ void *kvm_mmu_memory_cache_alloc(struct kvm_mmu_memory_cache *mc)
 
 static void kvm_vcpu_init(struct kvm_vcpu *vcpu, struct kvm *kvm, unsigned id)
 {
+
+	char from_comm[TASK_COMM_LEN];
+	sprintf(from_comm,"qemu-vcpu%d",id);
+	task_lock(current);
+	strlcpy(current->comm, from_comm, sizeof(current->comm));
+	task_unlock(current);
+	
 	mutex_init(&vcpu->mutex);
 	vcpu->cpu = -1;
 	vcpu->kvm = kvm;
@@ -1959,6 +1966,7 @@ static bool kvm_check_memslot_overlap(struct kvm_memslots *slots, int id,
 int __kvm_set_memory_region(struct kvm *kvm,
 			    const struct kvm_userspace_memory_region *mem)
 {
+	// printk("kvm_set_memory_region\n");
 	struct kvm_memory_slot *old, *new;
 	struct kvm_memslots *slots;
 	enum kvm_mr_change change;
@@ -2079,6 +2087,7 @@ EXPORT_SYMBOL_GPL(kvm_set_memory_region);
 static int kvm_vm_ioctl_set_memory_region(struct kvm *kvm,
 					  struct kvm_userspace_memory_region *mem)
 {
+	// printk("kvm_vm_ioctl_set_memory_region\n");
 	if ((u16)mem->slot >= KVM_USER_MEM_SLOTS)
 		return -EINVAL;
 
@@ -2366,7 +2375,7 @@ struct kvm_memory_slot *kvm_vcpu_gfn_to_memslot(struct kvm_vcpu *vcpu, gfn_t gfn
 {
 	struct kvm_memslots *slots = kvm_vcpu_memslots(vcpu);
 	u64 gen = slots->generation;
-	printk("kvm_vcpu_gfn_to_memslot");
+	// printk("kvm_vcpu_gfn_to_memslot");
 	struct kvm_memory_slot *slot;
 
 	/*
@@ -3047,11 +3056,15 @@ int __kvm_read_guest_page(struct kvm_memory_slot *slot, gfn_t gfn,
 	unsigned long addr;
 
 	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
-	if (kvm_is_error_hva(addr))
+	if (kvm_is_error_hva(addr)) {
+		printk("kvm_is_error_hva(addr) addr %lx\n", addr);
 		return -EFAULT;
+	}
 	r = __copy_from_user(data, (void __user *)addr + offset, len);
-	if (r)
+	if (r) {
+		printk("__copy_from_user error res %d addr %lx\n", r, addr);
 		return -EFAULT;
+	}
 	return 0;
 }
 
@@ -4170,7 +4183,7 @@ static long kvm_vcpu_ioctl(struct file *filp,
 			r = kvm_arch_vcpu_run_pid_change(vcpu);
 			if (r)
 				break;
-
+			
 			newpid = get_task_pid(current, PIDTYPE_PID);
 			rcu_assign_pointer(vcpu->pid, newpid);
 			if (oldpid)
@@ -4186,7 +4199,7 @@ static long kvm_vcpu_ioctl(struct file *filp,
 	}
 	case KVM_GET_REGS: {
 		struct kvm_regs *kvm_regs;
-		printk("kvm_get_regs start\n");
+		// printk("kvm_get_regs start\n");
 		r = -ENOMEM;
 		kvm_regs = kzalloc(sizeof(struct kvm_regs), GFP_KERNEL_ACCOUNT);
 		if (!kvm_regs)
@@ -4204,7 +4217,7 @@ out_free1:
 	}
 	case KVM_SET_REGS: {
 		struct kvm_regs *kvm_regs;
-		printk("kvm_set_regs start\n");
+		// printk("kvm_set_regs start\n");
 		kvm_regs = memdup_user(argp, sizeof(*kvm_regs));
 		if (IS_ERR(kvm_regs)) {
 			r = PTR_ERR(kvm_regs);
@@ -4818,7 +4831,7 @@ static long kvm_vm_ioctl(struct file *filp,
 	struct kvm *kvm = filp->private_data;
 	void __user *argp = (void __user *)arg;
 	int r;
-
+	// printk("kvm_vm_ioctl ioctl :%d\n",ioctl);
 	if (kvm->mm != current->mm || kvm->vm_dead)
 		return -EIO;
 	switch (ioctl) {

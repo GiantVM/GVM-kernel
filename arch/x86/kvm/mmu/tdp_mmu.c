@@ -5,6 +5,7 @@
 #include "mmu_internal.h"
 #include "mmutrace.h"
 #include "tdp_iter.h"
+#include "dsm-util.h"
 #include "tdp_mmu.h"
 #include "spte.h"
 
@@ -962,9 +963,9 @@ static int tdp_mmu_map_handle_target_level(struct kvm_vcpu *vcpu,
 		return RET_PF_RETRY;
 
 	if (unlikely(!fault->slot))
-		new_spte = make_mmio_spte(vcpu, iter->gfn, dsm_access);
+		new_spte = make_mmio_spte(vcpu, iter->gfn, dsm_access); // ACC_ALL
 	else{
-		printk("tdp_mmu_map_handle_target_level call make spte");
+		// printk("tdp_mmu_map_handle_target_level call make spte");
 		wrprot = make_spte(vcpu, sp, fault->slot, dsm_access, iter->gfn,
 					 fault->pfn, iter->old_spte, fault->prefetch, true,
 					 fault->map_writable, &new_spte);
@@ -1043,6 +1044,7 @@ static int tdp_mmu_split_huge_page(struct kvm *kvm, struct tdp_iter *iter,
  */
 int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int dsm_access)
 {
+	
 	struct kvm_mmu *mmu = vcpu->arch.mmu;
 	struct kvm *kvm = vcpu->kvm;
 	struct tdp_iter iter;
@@ -1119,6 +1121,7 @@ map_target_level:
 	ret = tdp_mmu_map_handle_target_level(vcpu, fault, &iter,dsm_access);
 
 retry:
+	// printk("in tdp map test hvaslot: %llx",gfn_to_hvaslot(vcpu->kvm,fault->slot,fault->gfn)->base_vfn);
 	rcu_read_unlock();
 	return ret;
 }

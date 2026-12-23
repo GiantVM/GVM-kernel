@@ -124,6 +124,7 @@
 	KVM_ARCH_REQ_FLAGS(31, KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
 #define KVM_REQ_HV_TLB_FLUSH \
 	KVM_ARCH_REQ_FLAGS(32, KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
+#define KVM_REQ_DSM_IRQ_FORWARD		KVM_ARCH_REQ(33)
 
 #define CR0_RESERVED_BITS                                               \
 	(~(unsigned long)(X86_CR0_PE | X86_CR0_MP | X86_CR0_EM | X86_CR0_TS \
@@ -997,6 +998,15 @@ struct kvm_vcpu_arch {
 
 	/* AMD MSRC001_0015 Hardware Configuration */
 	u64 msr_hwcr;
+#ifdef CONFIG_KVM_DSM
+	/* DSM interrupt forwarding */
+    bool dsm_irq_forward_pending;
+    /* GVM: set once this vCPU entered KVM_RUN on this host (remote vCPUs never do). */
+    bool gvm_runs_here;
+    u32 dsm_irq_forward_reg;     
+    u32 dsm_irq_forward_val;      
+    u32 dsm_irq_forward_dest_id;  
+#endif
 
 	/* pv related cpuid info */
 	struct {
@@ -1033,12 +1043,9 @@ struct kvm_lpage_info {
 
 
 #ifdef CONFIG_KVM_DSM
+// #define KVM_DSMPF_DEBUG
+// #define KVM_DSM_DEBUG
 
-#define KVM_DSM_DEBUG
-
-/* TODO: Make TCP interfaces compatible. */
-#define USE_KTCP_NETWORK
-// #define USE_KRDMA_NETWORK
 
 #define IVY_KVM_DSM
 // #define TARDIS_KVM_DSM
@@ -1047,15 +1054,9 @@ struct kvm_lpage_info {
 extern bool kvm_dsm_dbg_verbose;
 #endif
 
-#ifdef USE_KTCP_NETWORK
-	#include "../kvm/ktcp.h"
-	typedef struct socket kconnection_t;
-#endif
-
-#ifdef USE_KRDMA_NETWORK
-	#include "../kvm/krdma.h"
-	typedef struct krdma_cb kconnection_t;
-#endif
+/* The immutable per-VM ops table owns the concrete TCP/RDMA type. */
+typedef void kconnection_t;
+struct kvm_network_ops;
 
 /*
  * copyset is actually uint16_t. Hacking here is used for compatibility with
@@ -1071,7 +1072,7 @@ typedef uint32_t version_t;
 typedef uint32_t timestamp_t;
 
 #define KVM_DSM_W_SHARED
-#define KVM_DSM_DIFF
+// #define KVM_DSM_DIFF
 #define KVM_DSM_PF_PROFILE
 
 #define DSM_MAX_INSTANCES 16
@@ -1104,14 +1105,17 @@ struct kvm_dsm_info {
 	unsigned state;
 	DECLARE_BITMAP(copyset, DSM_MAX_INSTANCES);
 	struct mutex fast_path_lock;
-	bool fast_path_locked;
+	atomic_t fast_path_locked;
+	/* Only held across a bounded, fault-disabled instruction copy. */
+	rwlock_t fetch_lock;
+	unsigned int fetch_writers;
 #endif
-	unsigned pinned_read;
-	unsigned pinned_write;
+	atomic_t pinned_read;
+	atomic_t pinned_write;
 	struct mutex lock;
 #ifdef KVM_DSM_PF_PROFILE
-	unsigned read_pf;
-	unsigned write_pf;
+	u32 read_pf;
+	u32 write_pf;
 #endif
 
 #ifdef KVM_DSM_DIFF
@@ -1495,6 +1499,8 @@ struct kvm_arch {
 
 #ifdef CONFIG_KVM_DSM
 	bool dsm_enabled;
+	u32 dsm_transport;
+	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;
 	struct kvm_dsm_memslots *dsm_hvaslots;
 	struct mutex dsm_lock;
@@ -1673,6 +1679,11 @@ struct kvm_vcpu_stat {
 	u64 exits;
 	u64 io_exits;
 	u64 mmio_exits;
+	u64 insn_fetch;
+	u64 dsm_fetch_fast;
+	u64 gvm_ipi_local;
+	u64 gvm_ipi_local_fast;
+	u64 gvm_ipi_forward;
 	u64 signal_exits;
 	u64 irq_window_exits;
 	u64 nmi_window_exits;

@@ -5844,11 +5844,19 @@ static int nested_vmx_eptp_switching(struct kvm_vcpu *vcpu,
 		return 1;
 	if (index >= VMFUNC_EPTP_ENTRIES)
 		return 1;
-
+	// struct kvm_memory_slot *slot;
+	// if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, vmcs12->eptp_list_address >> PAGE_SHIFT, false) < 0)
+		// return 1;
 	if (kvm_vcpu_read_guest_page(vcpu, vmcs12->eptp_list_address >> PAGE_SHIFT,
 				     &new_eptp, index * 8, 8))
 		return 1;
-
+	// int r = kvm_vcpu_read_guest_page(vcpu, vmcs12->eptp_list_address >> PAGE_SHIFT,&new_eptp, index * 8, 8);
+	// kvm_dsm_vcpu_release_page(vcpu, slot, vmcs12->eptp_list_address >> PAGE_SHIFT);
+	// if (r)
+	// {
+		// return 1;
+	// }
+	// 
 	/*
 	 * If the (L2) guest does a vmfunc to the currently
 	 * active ept pointer, we don't have to do anything else

@@ -79,7 +79,7 @@ static_assert(!(SPTE_TDP_AD_MASK & SHADOW_ACC_TRACK_SAVED_MASK));
 /* Bits 9 and 10 are ignored by all non-EPT PTEs. */
 #define DEFAULT_SPTE_HOST_WRITABLE	BIT_ULL(9)
 #define DEFAULT_SPTE_MMU_WRITABLE	BIT_ULL(10)
-#define DEFAULT_SPTE_DSM_WRITEABLE		BIT_ULL(60)
+#define DEFAULT_SPTE_DSM_WRITEABLE		BIT_ULL(11)
 
 /*
  * Low ignored bits are at a premium for EPT, use high ignored bits, taking care

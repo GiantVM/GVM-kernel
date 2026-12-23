@@ -5429,7 +5429,6 @@ done:
 
 	if (rc == X86EMUL_CONTINUE)
 		writeback_registers(ctxt);
-
 	return (rc == X86EMUL_UNHANDLEABLE) ? EMULATION_FAILED : EMULATION_OK;
 
 twobyte_insn:

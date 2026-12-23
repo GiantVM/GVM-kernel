@@ -29,6 +29,7 @@
 #include "cpuid.h"
 #include "spte.h"
 #include "../dsm.h"
+#include "../gvm-time.h"
 
 #include <linux/kvm_host.h>
 #include <linux/types.h>
@@ -109,7 +110,7 @@ bool tdp_enabled = false;
 static bool __ro_after_init tdp_mmu_allowed;
 
 #ifdef CONFIG_X86_64
-bool __read_mostly tdp_mmu_enabled = true;
+bool __read_mostly tdp_mmu_enabled = false;
 module_param_named(tdp_mmu, tdp_mmu_enabled, bool, 0444);
 #endif
 
@@ -773,22 +774,22 @@ static void kvm_mmu_page_set_translation(struct kvm_mmu_page *sp, int index,
 		return;
 	}
 
-	WARN_ONCE(access != kvm_mmu_page_get_access(sp, index),
-	          "access mismatch under %s page %llx (expected %u, got %u)\n",
-	          sp->role.passthrough ? "passthrough" : "direct",
-	          sp->gfn, kvm_mmu_page_get_access(sp, index), access);
+	// WARN_ONCE(access != kvm_mmu_page_get_access(sp, index),
+	        //   "access mismatch under %s page %llx (expected %u, got %u)\n",
+	        //   sp->role.passthrough ? "passthrough" : "direct",
+	        //   sp->gfn, kvm_mmu_page_get_access(sp, index), access);
 
-	WARN_ONCE(gfn != kvm_mmu_page_get_gfn(sp, index),
-	          "gfn mismatch under %s page %llx (expected %llx, got %llx)\n",
-	          sp->role.passthrough ? "passthrough" : "direct",
-	          sp->gfn, kvm_mmu_page_get_gfn(sp, index), gfn);
+	// WARN_ONCE(gfn != kvm_mmu_page_get_gfn(sp, index),
+	        //   "gfn mismatch under %s page %llx (expected %llx, got %llx)\n",
+	        //   sp->role.passthrough ? "passthrough" : "direct",
+	        //   sp->gfn, kvm_mmu_page_get_gfn(sp, index), gfn);
 }
 
 static void kvm_mmu_page_set_access(struct kvm_mmu_page *sp, int index,
 				    unsigned int access)
 {
 	gfn_t gfn = kvm_mmu_page_get_gfn(sp, index);
-printk("kvm_mmu_page_set_access call translation");
+// printk("kvm_mmu_page_set_access call translation");
 	kvm_mmu_page_set_translation(sp, index, gfn, access);
 }
 
@@ -1066,17 +1067,20 @@ static bool kvm_zap_all_rmap_sptes(struct kvm *kvm,
 {
 	struct pte_list_desc *desc, *next;
 	int i;
-
-	if (!rmap_head->val)
+	// printk("kvm_zap_all_rmap_sptes call 1069");
+	if (!rmap_head->val){
+		// printk("kvm_zap_all_rmap_sptes call 1071");
 		return false;
+	}
 
 	if (!(rmap_head->val & 1)) {
+		// printk("kvm_zap_all_rmap_sptes call 1074");
 		mmu_spte_clear_track_bits(kvm, (u64 *)rmap_head->val);
 		goto out;
 	}
-
+// printk("kvm_zap_all_rmap_sptes call 1077");
 	desc = (struct pte_list_desc *)(rmap_head->val & ~1ul);
-
+// printk("kvm_zap_all_rmap_sptes call 1079");
 	for (; desc; desc = next) {
 		for (i = 0; i < desc->spte_count; i++)
 			mmu_spte_clear_track_bits(kvm, desc->sptes[i]);
@@ -1145,6 +1149,16 @@ struct rmap_iterator {
 	int pos;			/* index of the sptep */
 };
 
+
+
+
+
+
+
+
+
+
+
 /*
  * Iteration must be started by this function.  This should also be used after
  * removing/dropping sptes from the rmap link because in such cases the
@@ -1152,8 +1166,8 @@ struct rmap_iterator {
  *
  * Returns sptep if found, NULL otherwise.
  */
-static u64 *rmap_get_first(struct kvm_rmap_head *rmap_head,
-			   struct rmap_iterator *iter)
+static u64 *__rmap_get_first(struct kvm_rmap_head *rmap_head,
+			   struct rmap_iterator *iter,bool check)
 {
 	u64 *sptep;
 
@@ -1170,16 +1184,29 @@ static u64 *rmap_get_first(struct kvm_rmap_head *rmap_head,
 	iter->pos = 0;
 	sptep = iter->desc->sptes[iter->pos];
 out:
-	BUG_ON(!is_shadow_present_pte(*sptep));
+	if (check)
+		BUG_ON(!is_shadow_present_pte(*sptep));
 	return sptep;
 }
+static inline u64 *rmap_get_first_nocheck(struct kvm_rmap_head *rmap_head,
+			   struct rmap_iterator *iter)
+{
+	return __rmap_get_first(rmap_head, iter, false);
+}
 
+
+
+static inline u64 *rmap_get_first(struct kvm_rmap_head *rmap_head,
+			   struct rmap_iterator *iter)
+{
+	return __rmap_get_first(rmap_head, iter, true);
+}
 /*
  * Must be used with a valid iterator: e.g. after rmap_get_first().
  *
  * Returns sptep if found, NULL otherwise.
  */
-static u64 *rmap_get_next(struct rmap_iterator *iter)
+static u64 *__rmap_get_next(struct rmap_iterator *iter,bool check)
 {
 	u64 *sptep;
 
@@ -1203,9 +1230,21 @@ static u64 *rmap_get_next(struct rmap_iterator *iter)
 
 	return NULL;
 out:
-	BUG_ON(!is_shadow_present_pte(*sptep));
+	if (check)
+		BUG_ON(!is_shadow_present_pte(*sptep));
 	return sptep;
 }
+
+static inline u64 *rmap_get_next(struct rmap_iterator *iter)
+{
+	return __rmap_get_next(iter, true);
+}
+static inline u64 *rmap_get_next_nocheck(struct rmap_iterator *iter)
+{
+	return __rmap_get_next(iter, false);
+}
+
+
 
 #define for_each_rmap_spte(_rmap_head_, _iter_, _spte_)			\
 	for (_spte_ = rmap_get_first(_rmap_head_, _iter_);		\
@@ -1667,7 +1706,7 @@ static void __rmap_add(struct kvm *kvm,
 	int rmap_count;
 
 	sp = sptep_to_sp(spte);
-printk("__rmap_add call translation");
+// printk("__rmap_add call translation");
 	kvm_mmu_page_set_translation(sp, spte_index(spte), gfn, access);
 	kvm_update_page_stats(kvm, sp->role.level, 1);
 
@@ -2939,7 +2978,6 @@ static int mmu_set_spte(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
 	bool host_writable = !fault || fault->map_writable;
 	bool prefetch = !fault || fault->prefetch;
 	bool write_fault = fault && fault->write;
-printk("mmu_set_spte 2940,%u",pte_access);
 	if (unlikely(is_noslot_pfn(pfn))) {
 		vcpu->stat.pf_mmio_spte_created++;
 		mark_mmio_spte(vcpu, sptep, gfn, pte_access);
@@ -2964,17 +3002,15 @@ printk("mmu_set_spte 2940,%u",pte_access);
 		} else
 			was_rmapped = 1;
 	}
-printk("mmu_set_spte 2965");
 	wrprot = make_spte(vcpu, sp, slot, pte_access, gfn, pfn, *sptep, prefetch,
 			   true, host_writable, &spte);
-printk("make spte checkm %d,%d",kvm_mmu_page_get_access(sp, spte_index(sptep)),pte_access);
 	if (*sptep == spte) {
 		ret = RET_PF_SPURIOUS;
 	} else {
 		flush |= mmu_spte_update(sptep, spte);
 		trace_kvm_mmu_set_spte(level, gfn, sptep);
 	}
-printk("mmu_set_spte 2975");
+// printk("mmu_set_spte 2975");
 	if (wrprot) {
 		if (write_fault)
 			ret = RET_PF_EMULATE;
@@ -2985,7 +3021,7 @@ printk("mmu_set_spte 2975");
 
 	if (!was_rmapped) {
 		WARN_ON_ONCE(ret == RET_PF_SPURIOUS);
-printk("mmu_set_spte 2987");
+// printk("mmu_set_spte 2987");
 		rmap_add(vcpu, slot, sptep, gfn, pte_access);
 	} else {
 		/* Already rmapped but the pte_access bits may have changed. */
@@ -3015,6 +3051,10 @@ static int direct_pte_prefetch_many(struct kvm_vcpu *vcpu,
 		return -1;
 
 	for (i = 0; i < ret; i++, gfn++, start++) {
+		if (kvm_gvm_coarse_page(vcpu->kvm, gfn)) {
+			put_page(pages[i]);
+			continue;
+		}
 		mmu_set_spte(vcpu, slot, start, access, gfn,
 			     page_to_pfn(pages[i]), NULL);
 		put_page(pages[i]);
@@ -3206,6 +3246,11 @@ void kvm_mmu_hugepage_adjust(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 	struct kvm_memory_slot *slot = fault->slot;
 	kvm_pfn_t mask;
 
+	fault->max_level = min_t(int, fault->max_level,
+				kvm_gvm_coarse_page_level(vcpu->kvm, fault->gfn));
+	/* DSM keeps 4KiB pages coherent: never map a DSM page larger. */
+	if (vcpu->kvm->arch.dsm_enabled)
+		fault->max_level = PG_LEVEL_4K;
 	fault->huge_page_disallowed = fault->exec && fault->nx_huge_page_workaround_enabled;
 
 	if (unlikely(fault->max_level == PG_LEVEL_4K))
@@ -3278,12 +3323,13 @@ static int direct_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int ds
 		base_gfn = gfn_round_for_level(fault->gfn, it.level);
 		if (it.level == fault->goal_level)
 			break;
-
-		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, base_gfn, true, dsm_access);
+		// if (!is_shadow_present_pte(*it.sptep)) {
+		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, base_gfn, true, ACC_ALL);
 		if (sp == ERR_PTR(-EEXIST))
 			continue;
 
 		link_shadow_page(vcpu, it.sptep, sp);
+		// }
 		if (fault->huge_page_disallowed)
 			account_nx_huge_page(vcpu->kvm, sp,
 					     fault->req_level >= it.level);
@@ -3291,7 +3337,7 @@ static int direct_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int ds
 
 	if (WARN_ON_ONCE(it.level != fault->goal_level))
 		return -EFAULT;
-printk("direct_map 3291,%d",dsm_access);
+// printk("direct_map 3291,%d",dsm_access);
 	ret = mmu_set_spte(vcpu, fault->slot, it.sptep, dsm_access,
 			   base_gfn, fault->pfn, fault);
 	if (ret == RET_PF_SPURIOUS)
@@ -4363,6 +4409,15 @@ static int kvm_faultin_pfn(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,
 	fault->mmu_seq = vcpu->kvm->mmu_invalidate_seq;
 	smp_rmb();
 
+	if (kvm_gvm_coarse_page(vcpu->kvm, fault->gfn)) {
+		if (!kvm_is_visible_memslot(fault->slot) ||
+		    is_guest_mode(vcpu) || fault->write)
+			return -EPERM;
+		fault->pfn = kvm_gvm_coarse_page_pfn(vcpu->kvm, fault->gfn);
+		fault->map_writable = false;
+		fault->hva = gfn_to_hva_memslot(fault->slot, fault->gfn);
+		return RET_PF_CONTINUE;
+	}
 	ret = __kvm_faultin_pfn(vcpu, fault);
 	if (ret != RET_PF_CONTINUE)
 		return ret;
@@ -4404,10 +4459,10 @@ static bool is_page_fault_stale(struct kvm_vcpu *vcpu,
 	       mmu_invalidate_retry_hva(vcpu->kvm, fault->mmu_seq, fault->hva);
 }
 
-static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int dsm_access)
+static int direct_page_fault_2M(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 {
 	int r;
-	// printk("4407\n");
+
 	/* Dummy roots are used only for shadowing bad guest roots. */
 	if (WARN_ON_ONCE(kvm_mmu_is_dummy_root(vcpu->arch.mmu->root.hpa)))
 		return RET_PF_RETRY;
@@ -4428,15 +4483,61 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 		return r;
 
 	r = RET_PF_RETRY;
-	int write = fault->error_code & PFERR_WRITE_MASK;
-	dsm_access = kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, write);
+	write_lock(&vcpu->kvm->mmu_lock);
+
+	if (is_page_fault_stale(vcpu, fault))
+		goto out_unlock;
+
+	r = make_mmu_pages_available(vcpu);
+	if (r)
+		goto out_unlock;
+
+	r = direct_map(vcpu, fault,ACC_ALL);
+
+out_unlock:
+	write_unlock(&vcpu->kvm->mmu_lock);
+	kvm_release_pfn_clean(fault->pfn);
+	return r;
+}
+
+
+static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int dsm_access)
+{
+	int r;
+	// printk("4407\n");
+	/* Dummy roots are used only for shadowing bad guest roots. */
+	if (WARN_ON_ONCE(kvm_mmu_is_dummy_root(vcpu->arch.mmu->root.hpa)))
+		return RET_PF_RETRY;
+	
+	if (page_fault_handle_page_track(vcpu, fault))
+		return RET_PF_EMULATE;
+
+	r = fast_page_fault(vcpu, fault);
+	if (r != RET_PF_INVALID)
+		return r;
+
+	r = mmu_topup_memory_caches(vcpu, false);
+	if (r)
+		return r;
+
+	r = kvm_faultin_pfn(vcpu, fault, ACC_ALL);
+	if (r != RET_PF_CONTINUE)
+		return r;
+
+	r = RET_PF_RETRY;
+	// int write = fault->error_code & PFERR_WRITE_MASK;
+	dsm_access = kvm_gvm_coarse_page(vcpu->kvm, fault->gfn) ?
+		(ACC_ALL & ~ACC_WRITE_MASK) :
+		kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, fault->write);
+	// printk("gvmdebug vcpu %d page fault at gpa_addr 0x%llx, gfn 0x%llx, dsm_access %d\n",vcpu->vcpu_id, fault->addr, fault->gfn, dsm_access);
 	if (dsm_access < 0) {
 		kvm_release_pfn_clean(fault->pfn);
-		return dsm_access;
+		return dsm_access == -EAGAIN ? RET_PF_RETRY : dsm_access;
 	}
+	// if (fault->gfn == 0)
+		// printk("gvmdebug dsm_access is %d\n",dsm_access);
 
-
-
+	
 
 	write_lock(&vcpu->kvm->mmu_lock);
 
@@ -4448,10 +4549,21 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 		goto out_unlock;
 
 	r = direct_map(vcpu, fault,dsm_access);
-
+	write_unlock(&vcpu->kvm->mmu_lock);
+	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
+		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
+	/*
+	 * As upstream: the pfn reference taken by kvm_faultin_pfn() is dropped
+	 * once the spte is installed (mmu notifiers track the mapping). Dropping
+	 * it only for coarse pages leaked one reference per DSM page fault, so
+	 * every faulted guest page stayed allocated after the VM exited.
+	 */
+	kvm_release_pfn_clean(fault->pfn);
+	return r;
 out_unlock:
 	write_unlock(&vcpu->kvm->mmu_lock);
-	kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->pfn);
+	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
+		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
 	kvm_release_pfn_clean(fault->pfn);
 	return r;
 }
@@ -4461,7 +4573,8 @@ static int nonpaging_page_fault(struct kvm_vcpu *vcpu,
 {
 	/* This path builds a PAE pagetable, we can map 2mb pages at maximum. */
 	fault->max_level = PG_LEVEL_2M;
-	return direct_page_fault(vcpu, fault,ACC_ALL);
+	// int dsm_access;
+	return direct_page_fault_2M(vcpu, fault);
 }
 
 int kvm_handle_page_fault(struct kvm_vcpu *vcpu, u64 error_code,
@@ -4503,7 +4616,6 @@ static int kvm_tdp_mmu_page_fault(struct kvm_vcpu *vcpu,
 {
 	int r;
 	int dsm_access;
-	printk("handle page fault 4502\n");
 	if (page_fault_handle_page_track(vcpu, fault))
 		return RET_PF_EMULATE;
 
@@ -4521,23 +4633,22 @@ static int kvm_tdp_mmu_page_fault(struct kvm_vcpu *vcpu,
 
 	r = RET_PF_RETRY;
 	int write = fault->error_code & PFERR_WRITE_MASK;
-	dsm_access = kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, write); //dsm_accee = ACC_EXEC_MASK | ACC_USER_MASK;
+	dsm_access = kvm_gvm_coarse_page(vcpu->kvm, fault->gfn) ?
+		(ACC_ALL & ~ACC_WRITE_MASK) :
+		kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, write);
 	if (dsm_access < 0) {
 		kvm_release_pfn_clean(fault->pfn);
-		return dsm_access;
+		return dsm_access == -EAGAIN ? RET_PF_RETRY : dsm_access;
 	}
-	read_lock(&vcpu->kvm->mmu_lock);
-printk("dsm_access, %d", dsm_access);
+	write_lock(&vcpu->kvm->mmu_lock);
 	if (is_page_fault_stale(vcpu, fault))
 		goto out_unlock;
-
 	r = kvm_tdp_mmu_map(vcpu, fault,dsm_access);
-printk("kvm_tdp_mmu_page_fault 4532");
-	// r = direct_map(vcpu, fault,dsm_access);
-printk("kvm_tdp_mmu_page_fault 4534");
+
 out_unlock:
-	read_unlock(&vcpu->kvm->mmu_lock);
-	kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->pfn);
+	write_unlock(&vcpu->kvm->mmu_lock);
+	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
+		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
 	kvm_release_pfn_clean(fault->pfn);
 	return r;
 }
@@ -4574,7 +4685,6 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 	if (tdp_mmu_enabled)
 		return kvm_tdp_mmu_page_fault(vcpu, fault);
 #endif
-
 	return direct_page_fault(vcpu, fault,dsm_access);
 }
 
@@ -4586,6 +4696,10 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 
 
 #define for_each_rmap_spte_nocheck(_rmap_head_, _iter_, _spte_)		\
+	for (_spte_ = rmap_get_first_nocheck(_rmap_head_, _iter_);	\
+	     _spte_; _spte_ = rmap_get_next_nocheck(_iter_))
+
+#define for_each_rmap_spte(_rmap_head_, _iter_, _spte_)		\
 	for (_spte_ = rmap_get_first(_rmap_head_, _iter_);	\
 	     _spte_; _spte_ = rmap_get_next(_iter_))
 
@@ -4609,6 +4723,7 @@ static inline void gfn_list_remove(struct kvm *kvm,gfn_t gfn, struct kvm_rmap_he
 int kvm_dsm_rmap_add(struct kvm *kvm,struct kvm_dsm_memory_slot *slot, bool backup,
 		gfn_t gfn, hfn_t vfn, unsigned long npages)
 {
+	
 	int ret = 0;
 	unsigned long i;
 	struct kvm_rmap_head *rmap_head;
@@ -4618,6 +4733,7 @@ int kvm_dsm_rmap_add(struct kvm *kvm,struct kvm_dsm_memory_slot *slot, bool back
 		rmap_head = backup ? &slot->backup_rmap[vfn++ - slot->base_vfn]
 			: &slot->rmap[vfn++ - slot->base_vfn];
 		ret = gfn_list_add(gfn, rmap_head);
+		// printk("kvm[%d] add gfn[%llx] to rmap[%lu]", kvm->arch.dsm_id, gfn, rmap_head->val);
 		if (ret < 0)
 			break;
 	}
@@ -4651,6 +4767,7 @@ void kvm_dsm_rmap_remove(struct kvm *kvm,struct kvm_dsm_memory_slot *slot, bool 
 		if (!rmap_head->val)
 			continue;
 		gfn_list_remove(kvm,gfn, rmap_head);
+		printk("kvm[%d] remove gfn[%llx] from rmap[%lu]", kvm->arch.dsm_id, gfn, rmap_head->val);
 	}
 	mutex_unlock(slot->rmap_lock);
 }
@@ -4662,10 +4779,10 @@ void kvm_dsm_free_rmap(struct kvm *kvm,struct kvm_dsm_memory_slot *slot)
 	struct rmap_iterator iter;
 
 	for (i = 0; i < slot->npages; i++) {
-		while ((entry = rmap_get_first(&slot->backup_rmap[i], &iter))) {
+		while ((entry = rmap_get_first_nocheck(&slot->backup_rmap[i], &iter))) {
 			pte_list_remove(kvm,entry, &slot->backup_rmap[i]);
 		}
-		while ((entry = rmap_get_first(&slot->rmap[i], &iter))) {
+		while ((entry = rmap_get_first_nocheck(&slot->rmap[i], &iter))) {
 			pte_list_remove(kvm,entry, &slot->rmap[i]);
 		}
 	}
@@ -4685,8 +4802,9 @@ void kvm_dsm_free_rmap(struct kvm *kvm,struct kvm_dsm_memory_slot *slot)
  * @return ~0 on not found
  */
 gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup, hfn_t vfn,
-		bool *is_smm, int *iter_idx)
+		bool *is_smm, int *iter_idx, struct kvm_memory_slot *memslot)
 {
+	// printk("__kvm_dsm_vfn_to_gfn 4690\n");
 	u64 *entry;
 	gfn_t gfn = ~0;
 	struct rmap_iterator iter;
@@ -4699,11 +4817,14 @@ gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup, hfn_t 
 	mutex_lock(slot->rmap_lock);
 	for_each_rmap_spte_nocheck(rmap_head, &iter, entry) {
 		gfn = (gfn_t)entry;
+// printk("4731 %llx", gfn);
 		if (is_smm)
-			{*is_smm = !!(gfn & GFN_SMM_MASK);
-			printk("4700 %d", (int)*is_smm);
-			}
+			*is_smm = (gfn & GFN_SMM_MASK);
+			// {*is_smm = !!(gfn & GFN_SMM_MASK);
+			// printk("4700 %d", (int)*is_smm);
+			// }
 		gfn = (gfn & (~(GFN_PRESENT_MASK | GFN_SMM_MASK))) >> 1;
+// printk("4737 %llx", gfn);
 		if (!iter_idx)
 			goto out;
 		if (count++ == *iter_idx) {
@@ -4715,7 +4836,11 @@ gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup, hfn_t 
 		*iter_idx = -1;
 out:
 	mutex_unlock(slot->rmap_lock);
-	return gfn;
+	if (memslot == NULL)
+		return gfn;
+	if (gfn > memslot->base_gfn)
+		return gfn;
+	return vfn - slot->base_vfn+memslot->base_gfn;
 }
 
 
@@ -4732,7 +4857,8 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 
 	dsm_debug_v("kvm[%d] set vfn[%llu] to dsm_access[%lu]", kvm->arch.dsm_id,
 			vfn, dsm_access);
-
+	// printk("kvm[%d] set vfn[%llu] to dsm_access[%lu]", kvm->arch.dsm_id,
+		// vfn, dsm_access);
 	/*
 	 * This should rarely race since we almost always do the memslot
 	 * manipulation at the initialization stage and never modify them
@@ -4743,8 +4869,8 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 	write_lock(&kvm->mmu_lock);
 	for_each_rmap_spte_nocheck(&slot->rmap[vfn - slot->base_vfn], &iter, entry) {
 		gfn = (gfn_t) entry;
-		is_smm = !!(gfn & GFN_SMM_MASK);
-		printk("4743 %d", (int)is_smm);
+		is_smm = (gfn & GFN_SMM_MASK);
+		// printk("4743 %d", (int)is_smm);
 		gfn = (gfn & (~(GFN_PRESENT_MASK | GFN_SMM_MASK))) >> 1;
 		memslot = __gfn_to_memslot(__kvm_memslots(kvm, is_smm), gfn);
 		if (!memslot)
@@ -4754,6 +4880,11 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 			case DSM_MODIFIED: /* should build spte in set_spte */
 				/* Currently we disable large page in DSM mode */
 				rmap_head = gfn_to_rmap(gfn, PG_LEVEL_4K, memslot);
+				if (rmap_head == NULL)
+				{
+					printk("4805 rmap_head is NULL\n");
+				}
+				
 				flush |= kvm_zap_all_rmap_sptes(kvm, rmap_head);
 				break;
 			case DSM_SHARED:

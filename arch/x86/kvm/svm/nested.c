@@ -62,9 +62,12 @@ static u64 nested_svm_get_tdp_pdptr(struct kvm_vcpu *vcpu, int index)
 	u64 cr3 = svm->nested.ctl.nested_cr3;
 	u64 pdpte;
 	int ret;
-
+	// struct kvm_memory_slot *slot;
+	// if (ret = kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa_to_gfn(cr3), false) < 0)
+		// return ret;
 	ret = kvm_vcpu_read_guest_page(vcpu, gpa_to_gfn(cr3), &pdpte,
 				       offset_in_page(cr3) + index * 8, 8);
+	// kvm_dsm_vcpu_release_page(vcpu, slot, gpa_to_gfn(cr3));
 	if (ret)
 		return 0;
 	return pdpte;

@@ -96,8 +96,10 @@ __copy_from_user(void *to, const void __user *from, unsigned long n)
 
 	might_fault();
 	instrument_copy_from_user_before(to, from, n);
-	if (should_fail_usercopy())
+	if (should_fail_usercopy()) {
+		printk("should_fail_usercopy\n");
 		return n;
+	}
 	check_object_size(to, n, false);
 	res = raw_copy_from_user(to, from, n);
 	instrument_copy_from_user_after(to, from, n, res);

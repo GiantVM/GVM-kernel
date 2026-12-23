@@ -137,6 +137,7 @@ void kvm_coalesced_mmio_free(struct kvm *kvm)
 int kvm_vm_ioctl_register_coalesced_mmio(struct kvm *kvm,
 					 struct kvm_coalesced_mmio_zone *zone)
 {
+	// printk("kvm_vm_ioctl_register_coalesced_mmio\n");
 	int ret;
 	struct kvm_coalesced_mmio_dev *dev;
 

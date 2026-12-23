@@ -301,6 +301,24 @@ struct kvm_run {
 	__u64 psw_addr; /* psw lower half */
 #endif
 	union {
+		/* KVM_EXIT_DSM_IPI*/
+		struct {
+			__u32 id;
+			__u32 val;
+			__u32 val2;
+		} lapic_irq;
+		/* KVM_EXIT_DSM_X2APIC */
+		struct{
+			__u32 id;
+			__u64 data;
+		} x2apic;
+		/* KVM_EXIT_APIC_BASE */
+		struct {	
+			__u32 id;
+			bool host;
+			__u32 index;
+			__u64 data;
+		} apic_base;
 		/* KVM_EXIT_UNKNOWN */
 		struct {
 			__u64 hardware_exit_reason;

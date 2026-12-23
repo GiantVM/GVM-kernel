@@ -318,6 +318,9 @@ struct x86_emulate_ctxt {
 	bool gpa_available;
 	gpa_t gpa_val;
 
+	/* Valid only inside the current VMX final-data EPT fault handler.
+	 * Kept outside struct kvm_vcpu_arch to preserve its module ABI. */
+
 	/*
 	 * decode cache
 	 */

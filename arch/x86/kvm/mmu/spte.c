@@ -152,7 +152,7 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 		spte |= SPTE_TDP_AD_DISABLED;
 	else if (kvm_mmu_page_ad_need_write_protect(sp))
 		spte |= SPTE_TDP_AD_WRPROT_ONLY;
-
+// printk("make spte 155,%u",pte_access);
 	/*
 	 * For the EPT case, shadow_present_mask is 0 if hardware
 	 * supports exec-only page table entries.  In that case,
@@ -196,8 +196,10 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 							 kvm_is_mmio_pfn(pfn));
 	if (host_writable)
 		spte |= shadow_host_writable_mask;
-	else
+	else{
+// printk("!host_writable");
 		pte_access &= ~ACC_WRITE_MASK;
+	}
 
 #ifdef CONFIG_KVM_DSM
 	/*
@@ -206,8 +208,10 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	 * will not be erroneously "fixed" by fast_page_fault. When we are not in
 	 * DSM mode, all pages are always in DSM_MODIFIED state effectively.
 	 */
-	if (!vcpu->kvm->arch.dsm_enabled)
+	if (!vcpu->kvm->arch.dsm_enabled){
+		// printk("!vcpu->kvm->arch.dsm_enabled");
 		spte |= shadow_dsm_writable_mask;
+	}
 #endif
 
 	if (shadow_me_value && !kvm_is_mmio_pfn(pfn))
@@ -216,7 +220,8 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	spte |= (u64)pfn << PAGE_SHIFT;
 
 	if (pte_access & ACC_WRITE_MASK) {
-		spte |= PT_WRITABLE_MASK | shadow_mmu_writable_mask;
+// printk("make spte 219");
+		spte |= PT_WRITABLE_MASK | shadow_mmu_writable_mask | shadow_dsm_writable_mask;
 
 		/*
 		 * Optimization: for pte sync, if spte was writable the hash
@@ -236,12 +241,15 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 		if (mmu_try_to_unsync_pages(vcpu->kvm, slot, gfn, can_unsync, prefetch)) {
 			wrprot = true;
 			pte_access &= ~ACC_WRITE_MASK;
-			spte &= ~(PT_WRITABLE_MASK | shadow_mmu_writable_mask|shadow_dsm_writable_mask);
+			spte &= ~(PT_WRITABLE_MASK | shadow_mmu_writable_mask);
 		}
 	}
 
 	if (pte_access & ACC_WRITE_MASK)
+{
 		spte |= spte_shadow_dirty_mask(spte);
+// printk("make spte 247");
+}
 
 out:
 	if (prefetch)
@@ -256,6 +264,7 @@ out:
 		WARN_ON_ONCE(level > PG_LEVEL_4K);
 		mark_page_dirty_in_slot(vcpu->kvm, slot, gfn);
 	}
+
 
 	*new_spte = spte;
 	return wrprot;
@@ -453,6 +462,7 @@ void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only)
 	shadow_acc_track_mask	= VMX_EPT_RWX_MASK;
 	shadow_host_writable_mask = EPT_SPTE_HOST_WRITABLE;
 	shadow_mmu_writable_mask  = EPT_SPTE_MMU_WRITABLE;
+	shadow_dsm_writable_mask = DEFAULT_SPTE_DSM_WRITEABLE;
 
 	/*
 	 * EPT Misconfigurations are generated if the value of bits 2:0
