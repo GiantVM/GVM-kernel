@@ -246,9 +246,8 @@ read_again:
 	vec.iov_base = buffer + len;
 	ret = kernel_recvmsg(sock, &msg, &vec, 1, expected_size - len, flags | MSG_DONTWAIT);
 
-	if (ret == 0) {
-		return -EPIPE;
-	}
+	if (!ret)
+		return len ? -EPROTO : -ENODATA;
 
 	// Non-blocking on the first try
 	if (len == 0 && (flags & SOCK_NONBLOCK) &&
@@ -319,8 +318,10 @@ repoll:
 			goto repoll;
 		}
 		kfree(local_buffer);
-		printk(KERN_ERR "%s: __ktcp_receive error, ret %d\n",
-				__func__, ret);
+		if (ret == -ENODATA && tx_add->txid != 0xFF)
+			ret = -EPIPE;
+		if (ret != -ENODATA && ret != -ERESTARTSYS)
+			pr_err("%s: receive failed: %d\n", __func__, ret);
 		goto out;
 	}
 	usec_sleep = 0;

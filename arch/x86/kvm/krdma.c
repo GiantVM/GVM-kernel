@@ -650,14 +650,14 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	}
 
 	while (list_empty(&listen_cb->ready_conn)) {
-		wait_for_completion_interruptible(&listen_cb->cm_done);
+		ret = wait_for_completion_interruptible(&listen_cb->cm_done);
 		if (listen_cb->state == KRDMA_ERROR) {
 			printk(KERN_ERR "%s: rdma_listen cancel\n", __func__);
 			ret = -SERVER_EXIT;
 			goto exit;
 		}
-		if (kthread_should_stop()) {
-			ret = -SERVER_EXIT;
+		if (ret || kthread_should_stop()) {
+			ret = -ERESTARTSYS;
 			goto exit;
 		}
 	}
@@ -1154,8 +1154,12 @@ repoll:
 			goto repoll;
 		}
 		mutex_unlock(&cb->rlock);
-		printk(KERN_ERR "%s: krdma_poll error, ret %d\n",
-				__func__, ret);
+		if (ret == -EPIPE && txid == 0xFF &&
+		    READ_ONCE(cb->state) == KRDMA_DISCONNECTED &&
+		    !READ_ONCE(cb->send_error))
+			return -ENODATA;
+		if (ret != -ERESTARTSYS)
+			pr_err("%s: krdma_poll error, ret %d\n", __func__, ret);
 		return ret;
 	}
 	usec_sleep = 0;

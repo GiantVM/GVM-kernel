@@ -31,7 +31,14 @@ bool kvm_use_dirty_bitmap(struct kvm *kvm)
 #ifndef CONFIG_NEED_KVM_DIRTY_RING_WITH_BITMAP
 bool kvm_arch_allow_write_without_running_vcpu(struct kvm *kvm)
 {
+#ifdef CONFIG_X86
+	/* DSM can populate guest memory from a VM ioctl without a vCPU.
+	 * Such writes are tracked by the slot bitmap, never a vCPU ring.
+	 */
+	return READ_ONCE(kvm->arch.dsm_enabled) && !kvm->dirty_ring_size;
+#else
 	return false;
+#endif
 }
 #endif
 

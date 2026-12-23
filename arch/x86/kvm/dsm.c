@@ -615,13 +615,16 @@ out_listen_sock:
 		conn = list_first_entry(&conn_list, struct dsm_conn, link);
 		list_del(&conn->link);
 		for (i = 0; i < conn->nr_threads; i++) {
+			int status;
+
 			get_task_comm(comm, conn->threads[i]);
 			send_sig(SIGKILL, conn->threads[i], 1);
-			ret = kthread_stop(conn->threads[i]);
-			dsm_debug("kvm[%d] dsm connection thread %s exited with %d",
-					kvm->arch.dsm_id, comm, ret);
-			printk("kvm[%d] dsm connection thread %s exited with %d",
-					kvm->arch.dsm_id, comm, ret);
+			status = kthread_stop(conn->threads[i]);
+			if (status && !ret) {
+				pr_err("kvm-dsm: node-%d worker %s failed: %d\n",
+				       kvm->arch.dsm_id, comm, status);
+				ret = status;
+			}
 		}
 		kvm->arch.dsm_network_ops->release(conn->sock);
 		kfree(conn);
@@ -707,7 +710,15 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		ret = -ENOMEM;
 		goto out;
 	}
-	kvm->arch.dsm_enabled = true;
+	/* A VM ioctl can fetch a page without a running vCPU. */
+	mutex_lock(&kvm->lock);
+	if (kvm->dirty_ring_size) {
+		mutex_unlock(&kvm->lock);
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	WRITE_ONCE(kvm->arch.dsm_enabled, true);
+	mutex_unlock(&kvm->lock);
 	kvm->arch.dsm_id = params->dsm_id;
 	/* Do not expose a DSM server until the requested time service is ready.
 	 * A stopped, never-woken kthread cannot access the error-path storage. */
@@ -737,7 +748,9 @@ out:
 	kfree(kvm->arch.dsm_conn_socks);
 	kvm->arch.dsm_conn_socks = NULL;
 	kvm->arch.dsm_thread = NULL;
-	kvm->arch.dsm_enabled = false;
+	mutex_lock(&kvm->lock);
+	WRITE_ONCE(kvm->arch.dsm_enabled, false);
+	mutex_unlock(&kvm->lock);
 	kvfree(kvm->arch.dsm_hvaslots);
 	kvm->arch.dsm_hvaslots = NULL;
 out_free_cluster_iplist:
@@ -758,7 +771,7 @@ void kvm_dsm_free(struct kvm *kvm)
 
 	if (kvm->arch.dsm_enabled && kvm->arch.dsm_thread != NULL) {
 		printk(KERN_INFO "kvm-dsm: node-%d stopping dsm server\n", kvm->arch.dsm_id);
-		kvm->arch.dsm_stopped = true;
+		WRITE_ONCE(kvm->arch.dsm_stopped, true);
 		smp_mb();
 		send_sig(SIGKILL, kvm->arch.dsm_thread, 1);
 		ret = kthread_stop(kvm->arch.dsm_thread);

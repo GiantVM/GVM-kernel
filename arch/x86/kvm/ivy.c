@@ -600,7 +600,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 	struct dsm_request req;
 	bool retry = false;
 	hfn_t vfn;
-	char comm[TASK_COMM_LEN];
+	bool peer_closed = false;
 
 	char *page;
 	int len;
@@ -617,7 +617,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 		};
 
 		if (kthread_should_stop()) {
-			ret = -EPIPE;
+			ret = 0;
 			goto out;
 		}
 
@@ -625,6 +625,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 		BUG_ON(len > 0 && len != sizeof(struct dsm_request));
 
 		if (len <= 0) {
+			peer_closed = len == -ENODATA;
 			ret = len;
 			goto out;
 		}
@@ -732,20 +733,39 @@ out_unlock:
 	srcu_read_unlock(&kvm->srcu, idx);
 out:
 	kfree(page);
-	/* return zero since we quit voluntarily */
-	if (kvm->arch.dsm_stopped) {
+	/*
+	 * The peer may close an idle connection just before local teardown.
+	 * Only allow that ordering for a bounded interval. A truncated frame,
+	 * failed reply or disconnect during a fetch is always an error.
+	 */
+	if (peer_closed) {
+		long left = HZ;
+
+		for (;;) {
+			set_current_state(TASK_UNINTERRUPTIBLE);
+			if (READ_ONCE(kvm->arch.dsm_stopped) ||
+			    kthread_should_stop() || !left)
+				break;
+			left = schedule_timeout(left);
+		}
+		__set_current_state(TASK_RUNNING);
+		if (READ_ONCE(kvm->arch.dsm_stopped))
+			ret = 0;
+		else if (!xchg(&conn->disconnect_reported, true))
+			pr_err_ratelimited("kvm-dsm: node-%d peer disconnected while active\n",
+					   kvm->arch.dsm_id);
+	} else if (ret == -ERESTARTSYS && READ_ONCE(kvm->arch.dsm_stopped)) {
 		ret = 0;
 	}
-	else {
-		get_task_comm(comm, current);
-		dsm_debug("kvm[%d] %s exited server loop, error %d\n",
-				kvm->arch.dsm_id, comm, ret);
-	}
 
-	while (!kthread_should_stop()) {
+	/* Set the task state before checking stop to avoid a lost wakeup. */
+	for (;;) {
 		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop())
+			break;
 		schedule();
 	}
+	__set_current_state(TASK_RUNNING);
 	return ret;
 }
 

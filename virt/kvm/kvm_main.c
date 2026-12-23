@@ -4654,6 +4654,13 @@ static int kvm_vm_ioctl_enable_dirty_log_ring(struct kvm *kvm, u32 size)
 
 	mutex_lock(&kvm->lock);
 
+#ifdef CONFIG_X86
+	/* Serialize with kvm_dsm_init(): DSM needs bitmap dirty logging. */
+	if (kvm->arch.dsm_enabled) {
+		mutex_unlock(&kvm->lock);
+		return -EOPNOTSUPP;
+	}
+#endif
 	if (kvm->created_vcpus) {
 		/* We don't allow to change this value after vcpu created */
 		r = -EINVAL;
