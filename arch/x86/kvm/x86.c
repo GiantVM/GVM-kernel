@@ -22,6 +22,7 @@
 #include "ioapic.h"
 #include "gvm-shm.h"
 #include "gvm-irq.h"
+#include "gvm-ioeventfd.h"
 #include "mmu.h"
 #include "i8254.h"
 #include "tss.h"
@@ -4696,6 +4697,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_GVM_IRQ_RDMA:
 		r = !!kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA);
 		break;
+	case KVM_CAP_GVM_IOEVENTFD:
 	case KVM_CAP_GVM_IRQ_LINKS:
 		r = IS_ENABLED(CONFIG_INET);
 		break;
@@ -7210,6 +7212,14 @@ set_pit2_out:
 		break;
 	}
 #endif
+	case KVM_GVM_NOTIFY_LINKS:
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = gvm_notify_attach(kvm, argp);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		break;
+	case KVM_GVM_IOEVENTFD:
+		r = gvm_notify_export(kvm, argp);
+		break;
 	case KVM_GVM_SET_TSC:
 		return gvm_set_tsc(kvm, argp);
 	case KVM_SET_CLOCK:
@@ -12891,6 +12901,7 @@ EXPORT_SYMBOL_GPL(__x86_set_memory_region);
 
 void kvm_arch_pre_destroy_vm(struct kvm *kvm)
 {
+	gvm_notify_stop(kvm);
 	gvm_irq_stop(kvm);
 	kvm_mmu_pre_destroy_vm(kvm);
 }
@@ -12921,6 +12932,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 	kfree(srcu_dereference_check(kvm->arch.pmu_event_filter, &kvm->srcu, 1));
 	kvm_mmu_uninit_vm(kvm);
 	kvm_page_track_cleanup(kvm);
+	gvm_notify_free(kvm);
 	gvm_irq_free(kvm);
 	kvm_dsm_free(kvm);
 	kvm_xen_destroy_vm(kvm);

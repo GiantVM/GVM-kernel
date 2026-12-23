@@ -1482,6 +1482,7 @@ struct kvm_arch {
 	bool dsm_enabled;
 	struct gvm_shm_group *gvm_shm;
 	struct gvm_irq_router *gvm_irqs;
+	struct gvm_notify *gvm_notify;
 	u32 dsm_transport;
 	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;

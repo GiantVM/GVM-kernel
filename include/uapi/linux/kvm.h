@@ -1231,6 +1231,11 @@ struct kvm_gvm_irq_links {
 /* FDs are bootstrap-only for the RDMA variant. */
 #define KVM_CAP_GVM_IRQ_RDMA 0x47564d04
 #define KVM_GVM_IRQ_RDMA_LINKS _IOW(KVMIO, 0xea, struct kvm_gvm_irq_links)
+/* Separate ordered links for exported ioeventfds. Transport follows the VM. */
+#define KVM_CAP_GVM_IOEVENTFD 0x47564d05
+#define KVM_GVM_NOTIFY_LINKS _IOW(KVMIO, 0xe9, struct kvm_gvm_irq_links)
+#define KVM_GVM_IOEVENTFD _IOW(KVMIO, 0xe8, struct kvm_ioeventfd)
+
 
 /* Returns host TSC kHz when fine-grained scaling is available. */
 #define KVM_CAP_GVM_TSC 0x47564d02
