@@ -1219,6 +1219,15 @@ struct kvm_ppc_resize_hpt {
 #define KVM_CAP_X86_DSM 236
 /* GiantVM private KVM_CHECK_EXTENSION: supported per-VM backends. */
 #define KVM_CAP_GVM_TRANSPORTS 0x47564d01
+/* Returns host TSC kHz when fine-grained scaling is available. */
+#define KVM_CAP_GVM_TSC 0x47564d02
+struct kvm_gvm_tsc {
+	__u64 host_tsc;       /* local sample, cycles */
+	__u64 guest_tsc;      /* reference cycles at host_tsc */
+	__s32 rate_ppb;       /* correction relative to nominal frequency */
+	__u32 khz;            /* common virtual TSC frequency */
+};
+#define KVM_GVM_SET_TSC _IOW(KVMIO, 0xec, struct kvm_gvm_tsc)
 #define KVM_GVM_CAP_TCP        (1U << 0)
 #define KVM_GVM_CAP_RDMA       (1U << 1)
 #define KVM_GVM_CAP_SHM        (1U << 2)

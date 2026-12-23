@@ -125,6 +125,7 @@
 #define KVM_REQ_HV_TLB_FLUSH \
 	KVM_ARCH_REQ_FLAGS(32, KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
 #define KVM_REQ_DSM_IRQ_FORWARD		KVM_ARCH_REQ(33)
+#define KVM_REQ_GVM_TSC			KVM_ARCH_REQ_FLAGS(34, KVM_REQUEST_NO_WAKEUP)
 
 #define CR0_RESERVED_BITS                                               \
 	(~(unsigned long)(X86_CR0_PE | X86_CR0_MP | X86_CR0_EM | X86_CR0_TS \
@@ -888,6 +889,8 @@ struct kvm_vcpu_arch {
 	u64 l1_tsc_offset;
 	u64 tsc_offset; /* current tsc offset */
 	u64 last_guest_tsc;
+	u64 gvm_tsc_generation;
+	u64 gvm_tsc_offset;
 	u64 last_host_tsc;
 	u64 tsc_offset_adjustment;
 	u64 this_tsc_nsec;
@@ -1475,6 +1478,10 @@ struct kvm_arch {
 
 
 
+	/* Published under tsc_write_lock. Zero generation means native KVM. */
+	u64 gvm_tsc_generation;
+	u64 gvm_tsc_ratio;
+	u64 gvm_tsc_offset;
 	bool dsm_enabled;
 	bool gvm_shm_enabled;
 	u32 dsm_transport;

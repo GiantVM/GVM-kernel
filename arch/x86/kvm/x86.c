@@ -2771,6 +2771,83 @@ static void __kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 offset, u64 tsc,
 	kvm_track_tsc_matching(vcpu);
 }
 
+/*
+ * DSM owners share a time origin, not a memory page. Install each new
+ * slope at the current point on the previous line. Bound phase recovery
+ * to 50 ppm over a one-second horizon. Never step the running VM.
+ */
+static int gvm_set_tsc(struct kvm *kvm, void __user *argp)
+{
+	struct kvm_arch *ka = &kvm->arch;
+	struct kvm_gvm_tsc sample;
+	unsigned long flags;
+	u64 now, ratio, guest, target;
+	s64 error, ppb;
+
+	if (!READ_ONCE(ka->dsm_enabled) || !kvm_caps.has_tsc_control ||
+	    kvm_check_tsc_unstable() || !boot_cpu_has(X86_FEATURE_CONSTANT_TSC) ||
+	    !boot_cpu_has(X86_FEATURE_NONSTOP_TSC))
+		return -EOPNOTSUPP;
+	if (copy_from_user(&sample, argp, sizeof(sample)))
+		return -EFAULT;
+	if (!tsc_khz || sample.khz != tsc_khz ||
+	    sample.rate_ppb < -200000 || sample.rate_ppb > 200000)
+		return -EINVAL;
+
+	ppb = sample.rate_ppb;
+	ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
+				NSEC_PER_SEC + ppb, NSEC_PER_SEC);
+	raw_spin_lock_irqsave(&ka->tsc_write_lock, flags);
+	now = rdtsc_ordered();
+	if (now - sample.host_tsc > (u64)tsc_khz * 2000) {
+		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
+		return -ESTALE;
+	}
+	target = sample.guest_tsc + kvm_scale_tsc(now - sample.host_tsc, ratio);
+	guest = target;
+	if (ka->gvm_tsc_generation) {
+		guest = kvm_scale_tsc(now, ka->gvm_tsc_ratio) + ka->gvm_tsc_offset;
+		error = clamp_t(s64, target - guest, -(s64)tsc_khz, (s64)tsc_khz);
+		ppb += clamp_t(s64, div_s64(error * 1000000, tsc_khz),
+			       -50000, 50000);
+		ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
+					NSEC_PER_SEC + ppb, NSEC_PER_SEC);
+	}
+	if (!ratio || ratio >= kvm_caps.max_tsc_scaling_ratio) {
+		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
+		return -ERANGE;
+	}
+	ka->gvm_tsc_ratio = ratio;
+	ka->gvm_tsc_offset = guest - kvm_scale_tsc(now, ratio);
+	WRITE_ONCE(ka->gvm_tsc_generation, ka->gvm_tsc_generation + 1);
+	raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
+	/* Running vCPUs must leave guest mode. Sleeping ones catch up at entry. */
+	kvm_make_all_cpus_request(kvm, KVM_REQ_GVM_TSC);
+	return 0;
+}
+
+/* Only the vCPU thread may touch its VMCS. Preserve guest WRMSR deltas. */
+static void gvm_apply_tsc(struct kvm_vcpu *v)
+{
+	struct kvm_arch *ka = &v->kvm->arch;
+	struct kvm_vcpu_arch *a = &v->arch;
+	unsigned long flags;
+	u64 delta = 0;
+
+	if (likely(READ_ONCE(ka->gvm_tsc_generation) == a->gvm_tsc_generation))
+		return;
+	raw_spin_lock_irqsave(&ka->tsc_write_lock, flags);
+	if (a->gvm_tsc_generation)
+		delta = a->l1_tsc_offset - a->gvm_tsc_offset;
+	else
+		kvm_make_request(KVM_REQ_CLOCK_UPDATE, v);
+	kvm_vcpu_write_tsc_multiplier(v, ka->gvm_tsc_ratio);
+	kvm_vcpu_write_tsc_offset(v, ka->gvm_tsc_offset + delta);
+	a->gvm_tsc_offset = ka->gvm_tsc_offset;
+	a->gvm_tsc_generation = ka->gvm_tsc_generation;
+	raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
+}
+
 static void kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 data)
 {
 	struct kvm *kvm = vcpu->kvm;
@@ -3102,6 +3179,20 @@ static void __get_kvmclock(struct kvm *kvm, struct kvm_clock_data *data)
 	struct kvm_arch *ka = &kvm->arch;
 	struct pvclock_vcpu_time_info hv_clock;
 
+	if (READ_ONCE(ka->gvm_tsc_generation)) {
+		unsigned long flags;
+		u64 guest;
+
+		raw_spin_lock_irqsave(&ka->tsc_write_lock, flags);
+		data->host_tsc = rdtsc_ordered();
+		guest = kvm_scale_tsc(data->host_tsc, ka->gvm_tsc_ratio) +
+			ka->gvm_tsc_offset;
+		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
+		data->clock = mul_u64_u32_div(guest, 1000000, tsc_khz);
+		data->flags = 0;
+		return;
+	}
+
 	/* both __this_cpu_read() and rdtsc() should be on the same cpu */
 	get_cpu();
 
@@ -3264,7 +3355,16 @@ static int kvm_guest_time_update(struct kvm_vcpu *v)
 
 	/* With all the info we got, fill in the values */
 
-	if (kvm_caps.has_tsc_control)
+	if (vcpu->gvm_tsc_generation) {
+		/* pvclock and RDTSC follow the same virtual oscillator. */
+		u64 guest;
+
+		host_tsc = rdtsc_ordered();
+		tsc_timestamp = kvm_read_l1_tsc(v, host_tsc);
+		guest = tsc_timestamp - vcpu->l1_tsc_offset + vcpu->gvm_tsc_offset;
+		tgt_tsc_khz = tsc_khz;
+		kernel_ns = mul_u64_u32_div(guest, 1000000, tsc_khz);
+	} else if (kvm_caps.has_tsc_control)
 		tgt_tsc_khz = kvm_scale_tsc(tgt_tsc_khz,
 					    v->arch.l1_tsc_scaling_ratio);
 
@@ -3277,7 +3377,9 @@ static int kvm_guest_time_update(struct kvm_vcpu *v)
 	}
 
 	vcpu->hv_clock.tsc_timestamp = tsc_timestamp;
-	vcpu->hv_clock.system_time = kernel_ns + v->kvm->arch.kvmclock_offset;
+	vcpu->hv_clock.system_time = kernel_ns;
+	if (!vcpu->gvm_tsc_generation)
+		vcpu->hv_clock.system_time += v->kvm->arch.kvmclock_offset;
 	vcpu->last_guest_tsc = tsc_timestamp;
 
 	/* If the host uses TSC clocksource, then it is stable */
@@ -3842,7 +3944,13 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 		break;
 	case MSR_IA32_TSC:
 		if (msr_info->host_initiated) {
-			kvm_synchronize_tsc(vcpu, data);
+			/* Reset writeback must not rebase a calibrated owner. */
+			if (READ_ONCE(vcpu->kvm->arch.gvm_tsc_generation)) {
+				vcpu->arch.gvm_tsc_generation = 0;
+				kvm_make_request(KVM_REQ_GVM_TSC, vcpu);
+			} else {
+				kvm_synchronize_tsc(vcpu, data);
+			}
 		} else {
 			u64 adj = kvm_compute_l1_tsc_offset(vcpu, data) - vcpu->arch.l1_tsc_offset;
 			adjust_tsc_offset_guest(vcpu, adj);
@@ -4584,6 +4692,11 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_VM_DISABLE_NX_HUGE_PAGES:
 	case KVM_CAP_IRQFD_RESAMPLE:
 		r = 1;
+		break;
+	case KVM_CAP_GVM_TSC:
+		r = kvm_caps.has_tsc_control && !kvm_check_tsc_unstable() &&
+		    boot_cpu_has(X86_FEATURE_CONSTANT_TSC) &&
+		    boot_cpu_has(X86_FEATURE_NONSTOP_TSC) ? tsc_khz : 0;
 		break;
 	case KVM_CAP_GVM_TRANSPORTS:
 		r = KVM_GVM_CAP_SHM;
@@ -7109,6 +7222,8 @@ set_pit2_out:
 		break;
 	}
 #endif
+	case KVM_GVM_SET_TSC:
+		return gvm_set_tsc(kvm, argp);
 	case KVM_SET_CLOCK:
 		r = kvm_vm_ioctl_set_clock(kvm, argp);
 		break;
@@ -10697,6 +10812,8 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 	bool req_immediate_exit = false;
 
 	if (kvm_request_pending(vcpu)) {
+		if (kvm_check_request(KVM_REQ_GVM_TSC, vcpu))
+			gvm_apply_tsc(vcpu);
 		if (kvm_check_request(KVM_REQ_VM_DEAD, vcpu)) {
 			r = -EIO;
 			goto out;
@@ -12287,6 +12404,8 @@ void kvm_arch_vcpu_postcreate(struct kvm_vcpu *vcpu)
 		return;
 	vcpu_load(vcpu);
 	kvm_synchronize_tsc(vcpu, 0);
+	if (READ_ONCE(vcpu->kvm->arch.gvm_tsc_generation))
+		kvm_make_request(KVM_REQ_GVM_TSC, vcpu);
 	vcpu_put(vcpu);
 
 	/* poll control enabled by default */
