@@ -63,89 +63,16 @@ static inline void dsm_clear_copyset(struct kvm_dsm_memory_slot *slot, hfn_t vfn
 
 
 
-/*
- * Initial page homes. DSM page state starts zeroed, so every page is initially
- * owned by node 0: node 0 initialises an untouched page locally, every other
- * node fetches it (a full page) from node 0 on first touch, although guest RAM
- * that no QEMU wrote before boot is still zero everywhere. With
- * gvm_dsm_home="START-END@ID[,...]" (guest frame numbers, END exclusive; set at
- * load time, identical on all nodes) an untouched page in [START,END) is
- * initialised locally by node ID and other nodes ask ID for it; everything
- * else is unchanged (stored probOwner of untouched pages stays 0). Use it only
- * for guest RAM that QEMU on nodes other than ID does not initialise, e.g. the
- * RAM of the guest NUMA node that runs on node ID.
- */
-#define DSM_HOME_MAX 8
-static struct { gfn_t start, end; int id; } dsm_homes[DSM_HOME_MAX];
-static int dsm_nr_homes;
-
-static int dsm_home_param_set(const char *val, const struct kernel_param *kp)
+/* Node 0 initializes untouched pages, regardless of guest NUMA layout. */
+static inline bool dsm_initial_mine(struct kvm *kvm,
+				    struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-	char *buf, *cur, *tok;
-	int n = 0, ret = 0;
-
-	buf = kstrdup(val, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	cur = strim(buf);
-	while ((tok = strsep(&cur, ",")) && *tok) {
-		unsigned long long a, b;
-		int id;
-
-		if (n == DSM_HOME_MAX || sscanf(tok, "%llx-%llx@%d", &a, &b, &id) != 3 ||
-		    a >= b || id < 0 || id >= DSM_MAX_INSTANCES) {
-			ret = -EINVAL;
-			break;
-		}
-		dsm_homes[n].start = a;
-		dsm_homes[n].end = b;
-		dsm_homes[n].id = id;
-		n++;
-	}
-	if (!ret)
-		dsm_nr_homes = n;
-	kfree(buf);
-	return ret;
+	return !kvm->arch.dsm_id && dsm_is_initial(slot, vfn);
 }
 
-static int dsm_home_param_get(char *buf, const struct kernel_param *kp)
+static inline int dsm_route_owner(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-	int i, len = 0;
-
-	for (i = 0; i < dsm_nr_homes; i++)
-		len += sysfs_emit_at(buf, len, "%s%llx-%llx@%d", i ? "," : "",
-				     (unsigned long long)dsm_homes[i].start,
-				     (unsigned long long)dsm_homes[i].end, dsm_homes[i].id);
-	return len + sysfs_emit_at(buf, len, "\n");
-}
-
-static const struct kernel_param_ops dsm_home_param_ops = {
-	.set = dsm_home_param_set,
-	.get = dsm_home_param_get,
-};
-module_param_cb(gvm_dsm_home, &dsm_home_param_ops, NULL, 0444);
-
-static inline int dsm_home(gfn_t gfn)
-{
-	int i;
-
-	for (i = 0; i < dsm_nr_homes; i++)
-		if (gfn >= dsm_homes[i].start && gfn < dsm_homes[i].end)
-			return dsm_homes[i].id;
-	return 0;
-}
-
-/* Untouched page that this node initialises locally. */
-static inline bool dsm_initial_mine(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn, gfn_t gfn)
-{
-	return dsm_is_initial(slot, vfn) && dsm_home(gfn) == kvm->arch.dsm_id;
-}
-
-/* Where to send a request: the home of an untouched page, else probOwner. */
-static inline int dsm_route_owner(struct kvm_dsm_memory_slot *slot, hfn_t vfn, gfn_t gfn)
-{
-	return dsm_is_initial(slot, vfn) ? dsm_home(gfn) : dsm_get_prob_owner(slot, vfn);
+	return dsm_is_initial(slot, vfn) ? 0 : dsm_get_prob_owner(slot, vfn);
 }
 
 /*
@@ -396,7 +323,7 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 		if (ret < 0)
 			return ret;
 	}
-	else if (dsm_initial_mine(kvm, slot, vfn, req->gfn)) {
+	else if (dsm_initial_mine(kvm, slot, vfn)) {
 		/* Send back a dummy copyset. */
 		resp.inv_copyset = 0;
 		resp.version = dsm_get_version(slot, vfn);
@@ -420,7 +347,7 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 			.is_smm = req->is_smm,
 			.version = req->version,
 		};
-		owner = dsm_route_owner(slot, vfn, req->gfn);
+		owner = dsm_route_owner(slot, vfn);
 		ret = length = kvm_dsm_fetch(kvm, owner, true, &new_req, page, &resp);
 		if (ret < 0)
 			return ret;
@@ -523,7 +450,7 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 		BUG_ON(!(test_bit(kvm->arch.dsm_id, &resp.inv_copyset)));
 		resp.version = dsm_get_version(slot, vfn);
 	}
-	else if (dsm_initial_mine(kvm, slot, vfn, req->gfn)) {
+	else if (dsm_initial_mine(kvm, slot, vfn)) {
 		ret = kvm_read_guest_page_nonlocal(kvm, memslot, req->gfn, page, 0, PAGE_SIZE);
 		dsm_debug_v("kvm_read_guest_page_nonlocal = %d\n", ret);
 		if (ret < 0)
@@ -549,7 +476,7 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 			.is_smm = req->is_smm,
 			.version = req->version,
 		};
-		owner = dsm_route_owner(slot, vfn, req->gfn);
+		owner = dsm_route_owner(slot, vfn);
 		ret = length = kvm_dsm_fetch(kvm, owner, true, &new_req, page, &resp);
 		if (ret < 0)
 			goto out;
@@ -910,9 +837,8 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 			dsm_incr_version(slot, vfn);
 		}
 		else {
-			owner = dsm_route_owner(slot, vfn, gfn);
-			/* Untouched page homed here (node 0 unless gvm_dsm_home). */
-			if (unlikely(dsm_initial_mine(kvm, slot, vfn, gfn))) {
+			owner = dsm_route_owner(slot, vfn);
+			if (unlikely(dsm_initial_mine(kvm, slot, vfn))) {
 				dsmpf_debug("w_init %llu %llu %d\n",write_req_counter,gfn,kvm->arch.dsm_id);
 				dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
 				dsm_debug_v("kvm[%d](init 773) init owner of gfn[%llu,%d] "
@@ -983,14 +909,13 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 			.is_smm = is_smm,
 			.version = dsm_get_version(slot, vfn),
 		};
-		owner = dsm_route_owner(slot, vfn, gfn);
+		owner = dsm_route_owner(slot, vfn);
 		/*
 		 * If I'm the owner, then I would have already been in Shared or
 		 * Modified state.
 		 */
 		BUG_ON(dsm_is_owner(slot, vfn));
-		/* Untouched page homed here (node 0 unless gvm_dsm_home). */
-		if (unlikely(dsm_initial_mine(kvm, slot, vfn, gfn))) {
+		if (unlikely(dsm_initial_mine(kvm, slot, vfn))) {
 			dsmpf_debug("r_inv %llu %llu %d\n",read_req_counter,gfn,kvm->arch.dsm_id);
 			dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
 			dsm_debug_v("kvm[%d](init 841) init owner of gfn[%llu,%d] "
