@@ -4666,7 +4666,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		r = kvm_gvm_caps();
 		break;
 	case KVM_CAP_X86_DSM:
-		r = !!(kvm_gvm_caps() & ~KVM_GVM_CAP_SHM);
+		r = !!(kvm_gvm_caps() & (KVM_GVM_CAP_TCP | KVM_GVM_CAP_RDMA));
 		break;
 	case KVM_CAP_EXIT_HYPERCALL:
 		r = KVM_EXIT_HYPERCALL_VALID_MASK;

@@ -167,7 +167,7 @@ out:
 
 void gvm_arch_init(struct kvm_gvm_ops *ops)
 {
-	ops->caps |= KVM_GVM_CAP_SHM;
+	ops->caps |= KVM_GVM_CAP_SHM | KVM_GVM_CAP_SHM_IRQ;
 	ops->arch.ipi_targets_local = gvm_ipi_targets_local;
 	ops->arch.irq_apic_base = gvm_irq_apic_base;
 	ops->arch.irq_apic_write = gvm_irq_apic_write;

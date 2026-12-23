@@ -1260,6 +1260,9 @@ struct kvm_gvm_tsc {
 #define KVM_GVM_CAP_TCP        (1U << 0)
 #define KVM_GVM_CAP_RDMA       (1U << 1)
 #define KVM_GVM_CAP_SHM        (1U << 2)
+/* SHM_ENABLE with this flag uses IRQ_LINKS with fds == 0. */
+#define KVM_GVM_CAP_SHM_IRQ    (1U << 3)
+#define KVM_GVM_SHM_IRQ        (1U << 0)
 
 #ifdef KVM_CAP_IRQ_ROUTING
 

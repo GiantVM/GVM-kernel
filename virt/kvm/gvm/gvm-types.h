@@ -86,5 +86,6 @@ struct kvm_gvm {
 	u32 cluster_iplist_len;
 	char **cluster_iplist;
 	struct gvm_notify *gvm_notify;
+	struct gvm_irq_pair *shm_irqs;
 };
 #endif

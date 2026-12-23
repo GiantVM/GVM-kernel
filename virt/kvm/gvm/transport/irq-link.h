@@ -7,13 +7,29 @@
 #include "irq-message.h"
 #include "channel.h"
 
+struct gvm_irq_fifo {
+	spinlock_t lock;
+	wait_queue_head_t wait;
+	DECLARE_KFIFO_PTR(queue, struct irq_msg);
+	bool closed;
+};
+
+/* SHM owns both directions until the last VM leaves the shared session. */
+struct gvm_irq_pair {
+	struct gvm_irq_fifo to[2];
+	struct mutex lock;
+	u32 cpus;
+	u32 *ids;
+};
+
+int gvm_irq_fifo_init(struct gvm_irq_fifo *q);
+
 struct irq_peer {
 	struct kvm *kvm;
 	struct gvm_channel channel;
 	struct task_struct *tx, *rx;
-	spinlock_t lock;
-	wait_queue_head_t wait;
-	DECLARE_KFIFO_PTR(queue, struct irq_msg);
+	struct gvm_irq_fifo tx_fifo;
+	struct gvm_irq_fifo *out, *in;
 	struct mutex rpc;
 	struct completion done;
 	u64 reply;

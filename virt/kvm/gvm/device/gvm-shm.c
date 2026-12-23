@@ -4,11 +4,15 @@
 #include <linux/fs.h>
 #include "gvm-shm.h"
 #include "gvm-types.h"
+#include "irq-link.h"
+#include "irq.h"
 
 struct gvm_shm_group {
 	struct list_head link;
 	struct file *file;
 	unsigned long members;
+	bool kernel_irq, split;
+	struct gvm_irq_pair pair;
 };
 
 static LIST_HEAD(gvm_shm_groups);
@@ -21,7 +25,7 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
 	int ret = 0;
 
 	lockdep_assert_held(&kvm->arch.gvm->dsm_lock);
-	if (p->nodes != 2 || p->node >= p->nodes || p->flags)
+	if (p->nodes != 2 || p->node >= p->nodes || (p->flags & ~KVM_GVM_SHM_IRQ))
 		return -EINVAL;
 	if (kvm_gvm_active(kvm))
 		return -EBUSY;
@@ -43,15 +47,39 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
 		ret = -ENOMEM;
 		goto out;
 	}
+	g->kernel_irq = p->flags & KVM_GVM_SHM_IRQ;
+	if (g->kernel_irq) {
+		g->split = irqchip_split(kvm);
+		mutex_init(&g->pair.lock);
+		ret = gvm_irq_fifo_init(&g->pair.to[0]);
+		if (!ret)
+			ret = gvm_irq_fifo_init(&g->pair.to[1]);
+		if (ret) {
+			kfifo_free(&g->pair.to[0].queue);
+			kfree(g);
+			goto out;
+		}
+	}
 	g->file = get_file(file);
 	list_add_tail(&g->link, &gvm_shm_groups);
 join:
+	if (g->kernel_irq != !!(p->flags & KVM_GVM_SHM_IRQ) ||
+	    (g->kernel_irq && g->split != irqchip_split(kvm))) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (g->kernel_irq && READ_ONCE(g->pair.to[p->node].closed)) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
 	if (test_bit(p->node, &g->members)) {
 		ret = -EEXIST;
 		goto out;
 	}
 	__set_bit(p->node, &g->members);
 	kvm->arch.dsm_id = p->node;
+	if (g->kernel_irq)
+		kvm->arch.gvm->shm_irqs = &g->pair;
 	WRITE_ONCE(kvm->arch.gvm_shm, g);
 out:
 	mutex_unlock(&gvm_shm_groups_lock);
@@ -67,9 +95,21 @@ void kvm_gvm_shm_leave(struct kvm *kvm)
 		return;
 	mutex_lock(&gvm_shm_groups_lock);
 	WRITE_ONCE(kvm->arch.gvm_shm, NULL);
+	if (g->kernel_irq) {
+		int i;
+
+		kvm->arch.gvm->shm_irqs = NULL;
+		for (i = 0; i < 2; i++) {
+			WRITE_ONCE(g->pair.to[i].closed, true);
+			wake_up(&g->pair.to[i].wait);
+		}
+	}
 	__clear_bit(kvm->arch.dsm_id, &g->members);
 	if (!g->members) {
 		list_del(&g->link);
+		kfifo_free(&g->pair.to[0].queue);
+		kfifo_free(&g->pair.to[1].queue);
+		kfree(g->pair.ids);
 		fput(g->file);
 		kfree(g);
 	}

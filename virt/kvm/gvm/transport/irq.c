@@ -11,25 +11,37 @@
 #include "irq-link.h"
 #include "gvm-irq.h"
 
+int gvm_irq_fifo_init(struct gvm_irq_fifo *q)
+{
+	spin_lock_init(&q->lock);
+	init_waitqueue_head(&q->wait);
+	return kfifo_alloc(&q->queue, 4096, GFP_KERNEL);
+}
+
 static void gvm_irq_fail(struct irq_peer *p)
 {
 	WRITE_ONCE(p->failed, true);
 	complete_all(&p->done);
-	wake_up(&p->wait);
+	if (p->in)
+		wake_up(&p->in->wait);
+	else
+		wake_up(&p->out->wait);
 }
 
 static int gvm_irq_enqueue(struct irq_peer *p, struct irq_msg *m)
 {
-	if (READ_ONCE(p->stopping))
+	struct gvm_irq_fifo *q = p->out;
+
+	if (READ_ONCE(p->stopping) || READ_ONCE(q->closed))
 		return -ESHUTDOWN;
 	if (READ_ONCE(p->failed))
 		return -EIO;
-	if (!kfifo_in_spinlocked(&p->queue, m, 1, &p->lock)) {
+	if (!kfifo_in_spinlocked(&q->queue, m, 1, &q->lock)) {
 		pr_err_ratelimited("kvm-gvm: IRQ queue to node %d full\n", p->id);
 		gvm_irq_fail(p);
 		return -EIO;
 	}
-	wake_up(&p->wait);
+	wake_up(&q->wait);
 	return 0;
 }
 
@@ -108,21 +120,25 @@ static int irq_worker(void *arg)
 {
 	struct irq_peer *p = arg;
 	bool tx = current == p->tx;
+	struct gvm_irq_fifo *q = tx ? p->out : p->in;
 	struct irq_msg m;
 	int ret = 0;
 
 	while (!kthread_should_stop() && !READ_ONCE(p->stopping)) {
-		if (tx) {
-			wait_event(p->wait, kthread_should_stop() ||
-				   READ_ONCE(p->failed) || !kfifo_is_empty(&p->queue));
-			if (kthread_should_stop() || READ_ONCE(p->failed))
+		if (q) {
+			wait_event(q->wait, kthread_should_stop() || READ_ONCE(q->closed) ||
+				   READ_ONCE(p->failed) || !kfifo_is_empty(&q->queue));
+			if (kthread_should_stop() || READ_ONCE(p->failed) || READ_ONCE(q->closed))
 				break;
-			if (!kfifo_out_spinlocked(&p->queue, &m, 1, &p->lock))
+			if (!kfifo_out_spinlocked(&q->queue, &m, 1, &q->lock))
 				continue;
 		}
-		ret = gvm_channel_transfer(&p->channel, &m, sizeof(m), tx);
-		if (ret)
-			break;
+		/* SHM producers enqueue directly on this receiver's FIFO. */
+		if (!p->in) {
+			ret = gvm_channel_transfer(&p->channel, &m, sizeof(m), tx);
+			if (ret)
+				break;
+		}
 		if (!tx) {
 			ret = gvm_irq_receive(p, &m);
 			if (ret)
@@ -133,7 +149,7 @@ static int irq_worker(void *arg)
 		if (ret && ret != -EPIPE && ret != -ECONNRESET)
 			pr_warn("kvm-gvm: IRQ link %d error %d\n", p->id, ret);
 		gvm_irq_fail(p);
-		if (tx && !READ_ONCE(p->stopping)) {
+		if ((tx || p->in) && !READ_ONCE(p->stopping)) {
 			pr_info("kvm-gvm: IRQ link to node %d closed\n", p->id);
 			kvm_vm_dead(p->kvm);
 		}
@@ -149,7 +165,7 @@ static void release_links(struct gvm_irq_router *r)
 		struct irq_peer *p = &r->peer[i];
 
 		WRITE_ONCE(p->stopping, true);
-		if (p->tx)
+		if (p->tx || p->in)
 			gvm_irq_fail(p);
 		if (p->rx || p->tx)
 			gvm_channel_stop(&p->channel);
@@ -166,7 +182,7 @@ static void release_links(struct gvm_irq_router *r)
 			put_task_struct(p->tx);
 		}
 		gvm_channel_release(&p->channel);
-		kfifo_free(&p->queue);
+		kfifo_free(&p->tx_fifo.queue);
 	}
 }
 
@@ -216,6 +232,7 @@ static int gvm_irq_build_topology(struct kvm *kvm, struct gvm_irq_router *r,
 
 int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 {
+	struct gvm_irq_pair *pair = kvm->arch.gvm->shm_irqs;
 	struct kvm_gvm_irq_links cfg;
 	struct gvm_irq_router *r;
 	int fds[DSM_MAX_INSTANCES], i, ret;
@@ -225,14 +242,20 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 		return -EINVAL;
 	if (copy_from_user(&cfg, arg, sizeof(cfg)))
 		return -EFAULT;
-	if (!kvm->arch.dsm_enabled || kvm->arch.gvm_irqs ||
-	    cfg.nodes != kvm->arch.gvm->cluster_iplist_len ||
+	if (pair) {
+		if (rdma || cfg.fds || cfg.nodes != 2)
+			return -EINVAL;
+	} else if (!kvm->arch.dsm_enabled ||
+		   cfg.nodes != kvm->arch.gvm->cluster_iplist_len) {
+		return -EINVAL;
+	}
+	if (kvm->arch.gvm_irqs ||
 	    cfg.nodes < 2 || cfg.nodes > DSM_MAX_INSTANCES ||
 	    kvm->arch.dsm_id >= cfg.nodes ||
 	    !cfg.cpus || cfg.cpus > KVM_MAX_VCPUS || cfg.cpus % cfg.nodes ||
 	    cfg.cpus != atomic_read(&kvm->online_vcpus))
 		return -EINVAL;
-	if (copy_from_user(fds, u64_to_user_ptr(cfg.fds), cfg.nodes * sizeof(int)))
+	if (!pair && copy_from_user(fds, u64_to_user_ptr(cfg.fds), cfg.nodes * sizeof(int)))
 		return -EFAULT;
 	ids = memdup_user(u64_to_user_ptr(cfg.apic_ids), cfg.cpus * sizeof(*ids));
 	if (IS_ERR(ids))
@@ -256,16 +279,33 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 		p->kvm = kvm;
 		mutex_init(&p->rpc);
 		init_completion(&p->done);
-		spin_lock_init(&p->lock);
-		init_waitqueue_head(&p->wait);
-		ret = gvm_channel_open(&p->channel, fds[i], rdma,
-				       kvm->arch.dsm_id < i, sizeof(struct irq_msg));
-		if (ret)
-			goto fail;
-		ret = kfifo_alloc(&p->queue, 4096, GFP_KERNEL);
-		if (ret)
-			goto fail;
-		ret = make_worker(p, &p->tx, "irq-tx");
+		if (pair) {
+			size_t bytes = cfg.cpus * sizeof(*ids);
+
+			mutex_lock(&pair->lock);
+			if (!pair->ids) {
+				pair->ids = kmemdup(ids, bytes, GFP_KERNEL);
+				pair->cpus = cfg.cpus;
+				if (!pair->ids)
+					ret = -ENOMEM;
+			} else if (pair->cpus != cfg.cpus ||
+				   memcmp(pair->ids, ids, bytes)) {
+				ret = -EINVAL;
+			}
+			mutex_unlock(&pair->lock);
+			if (ret)
+				goto fail;
+			p->out = &pair->to[i];
+			p->in = &pair->to[r->local];
+		} else {
+			p->out = &p->tx_fifo;
+			ret = gvm_channel_open(&p->channel, fds[i], rdma,
+					       r->local < i, sizeof(struct irq_msg));
+			if (!ret)
+				ret = gvm_irq_fifo_init(p->out);
+			if (!ret)
+				ret = make_worker(p, &p->tx, "irq-tx");
+		}
 		if (!ret)
 			ret = make_worker(p, &p->rx, "irq-rx");
 		if (ret)
@@ -277,7 +317,8 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 	for (i = 0; i < cfg.nodes; i++) {
 		if (i != kvm->arch.dsm_id) {
 			wake_up_process(r->peer[i].rx);
-			wake_up_process(r->peer[i].tx);
+			if (r->peer[i].tx)
+				wake_up_process(r->peer[i].tx);
 		}
 	}
 	return 0;
