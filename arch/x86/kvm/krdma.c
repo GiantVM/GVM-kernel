@@ -19,6 +19,7 @@
 #include <linux/inet.h>
 #include <linux/proc_fs.h>
 #include <linux/kthread.h>
+#include <linux/sched/signal.h>
 #include <linux/kvm_host.h>
 
 #include "krdma.h"
@@ -65,6 +66,8 @@ typedef struct krdma_recv_trans {
 struct krdma_cb {
 	struct mutex slock;
 	struct mutex rlock;
+	/* Latched under slock; a failed send must never reuse this QP's buffers. */
+	int send_error;
 
 	enum krdma_role role;
 
@@ -127,6 +130,45 @@ int krdma_create_cb(struct krdma_cb **cbp, enum krdma_role role)
 
 	*cbp = cb;
 	return 0;
+}
+
+/* Ordinary vCPU kicks are not cancellation. There is no new deadline for
+ * a healthy transfer, including a slow initialization. Only explicit
+ * thread shutdown or a fatal userspace signal cancels it. */
+static bool krdma_cancelled(void)
+{
+	return fatal_signal_pending(current) ||
+		((current->flags & PF_KTHREAD) && kthread_should_stop());
+}
+
+/* mutex_lock_killable alone does not observe kthread_stop(). Keep the
+ * ordinary userspace mutex path and make only kernel-worker waits poll
+ * their explicit stop bit. No transport deadline is imposed. */
+static int krdma_lock_cancellable(struct mutex *lock)
+{
+	if (!(current->flags & PF_KTHREAD))
+		return mutex_lock_killable(lock);
+	while (!mutex_trylock(lock)) {
+		if (krdma_cancelled())
+			return -ERESTARTSYS;
+		usleep_range(50, 100);
+	}
+	if (krdma_cancelled()) {
+		mutex_unlock(lock);
+		return -ERESTARTSYS;
+	}
+	return 0;
+}
+
+static int krdma_wait_cm(struct krdma_cb *cb)
+{
+	for (;;) {
+		if (krdma_cancelled())
+			return -ERESTARTSYS;
+		if (wait_for_completion_timeout(&cb->cm_done,
+					       msecs_to_jiffies(100)))
+			return 0;
+	}
 }
 
 static int krdma_cma_event_handler(struct rdma_cm_id *cm_id,
@@ -210,11 +252,11 @@ int krdma_setup_buffers(struct krdma_cb *cb)
 			sizeof(krdma_recv_trans_t));
 
 	for (i = 0; i < RDMA_SEND_BUF_SIZE; i++) {
-		cb->send_trans_buf[i].send_buf = ib_dma_alloc_coherent(cb->pd->device,
+		cb->send_trans_buf[i].send_buf = dma_alloc_coherent(cb->pd->device->dma_device,
 				RDMA_SEND_BUF_LEN, &cb->send_trans_buf[i].send_dma_addr,
 				GFP_KERNEL | GFP_DMA);
 		if (!cb->send_trans_buf[i].send_buf) {
-			printk(KERN_ERR "%s: ib_dma_alloc_coherent send_buf failed\n",
+			printk(KERN_ERR "%s: dma_alloc_coherent send_buf failed\n",
 					 __func__);
 			goto out_free_bufs;
 		}
@@ -232,7 +274,7 @@ int krdma_setup_buffers(struct krdma_cb *cb)
 	}
 
 	for (i = 0; i < RDMA_RECV_BUF_SIZE; i++) {
-		cb->recv_trans_buf[i].recv_buf = ib_dma_alloc_coherent(cb->pd->device,
+		cb->recv_trans_buf[i].recv_buf = dma_alloc_coherent(cb->pd->device->dma_device,
 				RDMA_RECV_BUF_LEN, &cb->recv_trans_buf[i].recv_dma_addr,
 				GFP_KERNEL | GFP_DMA);
 		if (!cb->recv_trans_buf[i].recv_buf) {
@@ -255,16 +297,18 @@ int krdma_setup_buffers(struct krdma_cb *cb)
 out_free_bufs:
 	for (i = 0; i < RDMA_SEND_BUF_SIZE; i++) {
 		if (cb->send_trans_buf[i].send_buf) {
-			ib_dma_free_coherent(cb->pd->device, RDMA_SEND_BUF_LEN,
+			dma_free_coherent(cb->pd->device->dma_device, RDMA_SEND_BUF_LEN,
 					cb->send_trans_buf[i].send_buf,
 					cb->send_trans_buf[i].send_dma_addr);
+			cb->send_trans_buf[i].send_buf = NULL;
 		}
 	}
 	for (i = 0; i < RDMA_RECV_BUF_SIZE; i++) {
 		if (cb->recv_trans_buf[i].recv_buf) {
-			ib_dma_free_coherent(cb->pd->device, RDMA_RECV_BUF_LEN,
+			dma_free_coherent(cb->pd->device->dma_device, RDMA_RECV_BUF_LEN,
 					cb->recv_trans_buf[i].recv_buf,
 					cb->recv_trans_buf[i].recv_dma_addr);
+			cb->recv_trans_buf[i].recv_buf = NULL;
 		}
 	}
 	return -ENOMEM;
@@ -276,7 +320,7 @@ int krdma_free_buffers(struct krdma_cb *cb)
 
 	for (i = 0; i < RDMA_SEND_BUF_SIZE; i++) {
 		if (cb->send_trans_buf[i].send_buf) {
-			ib_dma_free_coherent(cb->pd->device, RDMA_SEND_BUF_LEN,
+			dma_free_coherent(cb->pd->device->dma_device, RDMA_SEND_BUF_LEN,
 					cb->send_trans_buf[i].send_buf,
 					cb->send_trans_buf[i].send_dma_addr);
 			cb->send_trans_buf[i].send_buf = NULL;
@@ -284,7 +328,7 @@ int krdma_free_buffers(struct krdma_cb *cb)
 	}
 	for (i = 0; i < RDMA_RECV_BUF_SIZE; i++) {
 		if (cb->recv_trans_buf[i].recv_buf) {
-			ib_dma_free_coherent(cb->pd->device, RDMA_RECV_BUF_LEN,
+			dma_free_coherent(cb->pd->device->dma_device, RDMA_RECV_BUF_LEN,
 					cb->recv_trans_buf[i].recv_buf,
 					cb->recv_trans_buf[i].recv_dma_addr);
 		}
@@ -309,6 +353,8 @@ static int krdma_connect_single(const char *host, const char *port,
 	if (host == NULL || port == NULL || cb == NULL)
 		return -EINVAL;
 
+	/* Previous CM callbacks are drained before a connect retry. */
+	reinit_completion(&cb->cm_done);
 	/* Create cm_id */
 	cb->cm_id = rdma_create_id(&init_net, krdma_cma_event_handler, cb,
 					RDMA_PS_TCP, IB_QPT_RC);
@@ -317,12 +363,12 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_create_id error %d\n", ret);
 		goto exit;
 	}
-	pgprintk("created cm_id %p\n", cb->cm_id);
+	printk("created cm_id %p\n", cb->cm_id);
 
 	/* Resolve address */
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
-	kstrtol(port, 10, &portdec);
+	BUG_ON(kstrtol(port, 10, &portdec) != 0);
 	addr.sin_addr.s_addr = in_aton(host);
 	addr.sin_port = htons(portdec);
 	ret = rdma_resolve_addr(cb->cm_id, NULL,
@@ -331,11 +377,13 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_resolve_addr failed, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	wait_for_completion(&cb->cm_done);
+	ret = krdma_wait_cm(cb);
+	if (ret)
+		goto free_cm_id;
 	if (cb->state != KRDMA_ADDR_RESOLVED) {
 		ret = -STATE_ERROR;
 		printk(KERN_ERR "rdma_resolve_route state error, ret %d\n", ret);
-		goto exit;
+		goto free_cm_id;
 	}
 	pgprintk("rdma_resolve_addr succeed, device[%s] port_num[%u]\n",
 			cb->cm_id->device->name, cb->cm_id->port_num);
@@ -346,11 +394,13 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_resolve_route failed, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	wait_for_completion(&cb->cm_done);
+	ret = krdma_wait_cm(cb);
+	if (ret)
+		goto free_cm_id;
 	if (cb->state != KRDMA_ROUTE_RESOLVED) {
 		ret = -STATE_ERROR;
 		printk(KERN_ERR "rdma_resolve_route state error, ret %d\n", ret);
-		goto exit;
+		goto free_cm_id;
 	}
 	pgprintk("rdma_resolve_route succeed, cm_id %p\n", cb->cm_id);
 
@@ -439,12 +489,22 @@ static int krdma_connect_single(const char *host, const char *port,
 	 */
 	conn_param.rnr_retry_count = 7;
 
+	/* CM defaults to code 0 (655.36 ms), not a zero-delay RNR retry.
+	 * DSM bursts can briefly exhaust receive credits; advertise 640 us
+	 * instead while retaining reliable delivery and infinite RNR retries.
+	 */
+	ret = rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+	if (ret)
+		goto free_buffers;
+
 	ret = rdma_connect(cb->cm_id, &conn_param);
 	if (ret) {
 		printk(KERN_ERR "rdma_connect failed, ret %d\n", ret);
 		goto free_buffers;
 	}
-	wait_for_completion(&cb->cm_done);
+	ret = krdma_wait_cm(cb);
+	if (ret)
+		goto free_buffers;
 	if (cb->state != KRDMA_CONNECTED) {
 		printk(KERN_ERR "%s: wait for KRDMA_CONNECTED state, but get %d\n",
 				__func__, cb->state);
@@ -459,8 +519,9 @@ static int krdma_connect_single(const char *host, const char *port,
 	return 0;
 
 free_buffers:
-	krdma_free_buffers(cb);
+	/* Posted receive buffers remain HCA-owned until QP destruction. */
 	rdma_destroy_qp(cb->cm_id);
+	krdma_free_buffers(cb);
 free_recv_cq:
 	ib_destroy_cq(cb->recv_cq);
 free_send_cq:
@@ -513,6 +574,7 @@ retry:
 	*conn_cb = NULL;
 	printk(KERN_ERR "%s: krdma_connect_single failed, ret: %d\n",
 			__func__, ret);
+	kfree(cb);
 	return ret;
 }
 
@@ -542,12 +604,12 @@ int krdma_listen(const char *host, const char *port, struct krdma_cb **listen_cb
 		printk(KERN_ERR "rdma_create_id error %d\n", ret);
 		goto exit;
 	}
-	pgprintk("created cm_id %p\n", cb->cm_id);
+	printk("created cm_id %p\n", cb->cm_id);
 
 	/* Bind address. */
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
-	kstrtol(port, 10, &portdec);
+	BUG_ON(kstrtol(port, 10, &portdec) != 0);
 	addr.sin_addr.s_addr = in_aton(host);
 	addr.sin_port = htons(portdec);
 	ret = rdma_bind_addr(cb->cm_id, (struct sockaddr *)&addr);
@@ -555,7 +617,7 @@ int krdma_listen(const char *host, const char *port, struct krdma_cb **listen_cb
 		printk(KERN_ERR "rdma_bind_addr failed, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	pgprintk("rdma_bind_addr succeed, device[%s] port_num[%u]\n",
+	printk("rdma_bind_addr succeed, device[%s] port_num[%u]\n",
 			cb->cm_id->device->name, cb->cm_id->port_num);
 
 	ret = rdma_listen(cb->cm_id, 3);
@@ -563,7 +625,7 @@ int krdma_listen(const char *host, const char *port, struct krdma_cb **listen_cb
 		printk(KERN_ERR "rdma_listen failed: %d\n", ret);
 		goto free_cm_id;
 	}
-	pgprintk("rdma_listen start...\n");
+	printk("rdma_listen start...\n");
 	return 0;
 
 free_cm_id:
@@ -606,7 +668,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	list_add_tail(&cb->list, &listen_cb->active_conn);
 	*accept_cb = cb;
 
-	pgprintk("get connection, cm_id %p\n", cb->cm_id);
+	printk("get connection, cm_id %p\n", cb->cm_id);
 
 	/* Create Protection Domain. */
 	cb->pd = ib_alloc_pd(cb->cm_id->device, 0);
@@ -614,7 +676,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 		printk(KERN_ERR "ib_alloc_pd failed\n");
 		goto free_conn_cm_id;
 	}
-	pgprintk("ib_alloc_pd succeed, cm_id %p\n", cb->cm_id);
+	printk("ib_alloc_pd succeed, cm_id %p\n", cb->cm_id);
 
 	/* Create send Completion Queue. */
 	memset(&cq_attr, 0, sizeof(cq_attr));
@@ -638,7 +700,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 		goto free_send_cq;
 	}
 
-	pgprintk("ib_create_cq succeed, cm_id %p\n", cb->cm_id);
+	printk("ib_create_cq succeed, cm_id %p\n", cb->cm_id);
 
 	/* Create Queue Pair. */
 	memset(&qp_init_attr, 0, sizeof(qp_init_attr));
@@ -658,7 +720,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 		goto free_recv_cq;
 	}
 	cb->qp = cb->cm_id->qp;
-	pgprintk("ib_create_qp succeed, cm_id %p\n", cb->cm_id);
+	printk("ib_create_qp succeed, cm_id %p\n", cb->cm_id);
 
 	/* Setup buffers. */
 	ret = krdma_setup_buffers(cb);
@@ -680,19 +742,30 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	memset(&conn_param, 0, sizeof conn_param);
 	conn_param.retry_count = conn_param.rnr_retry_count = 7;
 
+	/* CM defaults to code 0 (655.36 ms), not a zero-delay RNR retry.
+	 * DSM bursts can briefly exhaust receive credits; advertise 640 us
+	 * instead while retaining reliable delivery and infinite RNR retries.
+	 */
+	ret = rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+	if (ret)
+		goto free_buffers;
+
 	ret = rdma_accept(cb->cm_id, &conn_param);
 	if (ret) {
 		printk(KERN_ERR "rdma_accept error: %d\n", ret);
 		goto free_buffers;
 	}
-	wait_for_completion(&cb->cm_done);
+	ret = krdma_wait_cm(cb);
+	if (ret)
+		goto free_buffers;
 	if (cb->state != KRDMA_CONNECTED) {
+		ret = -ECONNRESET;
 		printk(KERN_ERR "%s: wait for KRDMA_CONNECTED state, but get %d\n",
 				 __func__, cb->state);
 		goto free_buffers;
 	}
 
-	pgprintk("new connection accepted with the following attributes:\n"
+	printk("new connection accepted with the following attributes:\n"
 		"local: %pI4:%d\nremote: %pI4:%d\n",
 		&((struct sockaddr_in *)&cb->cm_id->route.addr.src_addr)->sin_addr.s_addr,
 		ntohs(((struct sockaddr_in *)&cb->cm_id->route.addr.src_addr)->sin_port),
@@ -702,8 +775,9 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	return 0;
 
 free_buffers:
-	krdma_free_buffers(cb);
+	/* Posted receive buffers remain HCA-owned until QP destruction. */
 	rdma_destroy_qp(cb->cm_id);
+	krdma_free_buffers(cb);
 free_recv_cq:
 	ib_destroy_cq(cb->recv_cq);
 free_send_cq:
@@ -785,7 +859,12 @@ static int krdma_poll(struct krdma_cb *cb, imm_t *imm, size_t *length,
 	}
 
 repoll:
-	switch (cb->state) {
+	if (krdma_cancelled())
+		return -ERESTARTSYS;
+	ret = READ_ONCE(cb->send_error);
+	if (ret)
+		return ret;
+	switch (READ_ONCE(cb->state)) {
 		case KRDMA_ERROR:
 			return -STATE_ERROR;
 		case KRDMA_DISCONNECTED:
@@ -795,10 +874,13 @@ repoll:
 			/* Okay by default. */
 	}
 	/* Spin waiting for send/recv completion */
-	while ((ret = ib_poll_cq(cq, 1, &wc) == 1)) {
+	while ((ret = ib_poll_cq(cq, 1, &wc)) == 1) {
 		if (wc.status != IB_WC_SUCCESS) {
-			if (wc.status == IB_WC_WR_FLUSH_ERR)
+			if (wc.status == IB_WC_WR_FLUSH_ERR) {
+				if (type == KRDMA_SEND)
+					return -EPIPE;
 				continue;
+			}
 			printk(KERN_ERR "%s: wc.status: %s wr.id %llu\n", __func__,
 					ib_wc_status_msg(wc.status), wc.wr_id);
 			return -STATE_ERROR;
@@ -813,14 +895,11 @@ repoll:
 		switch (wc.opcode) {
 		case IB_WC_SEND:
 			BUG_ON(type != KRDMA_SEND);
-			pgprintk("cb %p send completion, wr_id 0x%llx retry %d times\n", cb, wc.wr_id, retry_cnt);
+			// printk("cb %p send completion, wr_id 0x%llx retry %d times\n", cb, wc.wr_id, retry_cnt);
 			break;
 		case IB_WC_RECV:
 			BUG_ON(type != KRDMA_RECV);
-			pgprintk("cb %p recv completion, wr_id 0x%llx\n", cb, wc.wr_id);
-			if ((ret = (krdma_post_recv(cb))) < 0) {
-				return -STATE_ERROR;
-			}
+			// printk("cb %p recv completion, wr_id 0x%llx\n", cb, wc.wr_id);
 			break;
 		default:
 			printk(KERN_ERR "%s: Unexpected opcode %u\n",
@@ -898,20 +977,14 @@ static int search_empty_send_buf(struct krdma_cb *cb, krdma_send_trans_t **trans
 {
 	int i;
 
-	/* TODO: Is this necessary? */
-	static int last_schedule = 0;
-
-	last_schedule = (last_schedule + 1) % RDMA_SEND_BUF_SIZE;
-
-	for (i = last_schedule; i < last_schedule + RDMA_SEND_BUF_SIZE; i++) {
-		if (cb->send_trans_buf[i % RDMA_SEND_BUF_SIZE].state == INVALID) {
-			*trans = &cb->send_trans_buf[i % RDMA_SEND_BUF_SIZE];
-			last_schedule = i % RDMA_SEND_BUF_SIZE;
-			return i % RDMA_SEND_BUF_SIZE;
+	/* Sends are serialized by slock; no shared scheduling cursor is needed. */
+	for (i = 0; i < RDMA_SEND_BUF_SIZE; i++) {
+		if (cb->send_trans_buf[i].state == INVALID) {
+			*trans = &cb->send_trans_buf[i];
+			return i;
 		}
 	}
-	/* Buffer overflow */
-	BUG();
+	return -ENOSPC;
 }
 
 static int search_empty_recv_buf(struct krdma_cb *cb, krdma_recv_trans_t **trans)
@@ -975,7 +1048,7 @@ static void build_krdma_send_output(const struct krdma_cb *cb,
  * |<----real data (sz=ret_val of send/recv)--->|<---2nd part of tx_add--->|
  */
 /* rdma transaction->krdma interfaces. */
-static size_t build_krdma_recv_output(struct krdma_cb *cb,
+static int build_krdma_recv_output(struct krdma_cb *cb,
 		krdma_recv_trans_t *trans, char *buffer, tx_add_t *tx_add)
 {
 	size_t real_length = trans->length - (sizeof(tx_add_t) - sizeof(imm_t));
@@ -987,6 +1060,15 @@ static size_t build_krdma_recv_output(struct krdma_cb *cb,
 
 	trans->state = INVALID;
 
+	/*
+	 * The caller holds rlock and the payload is now in its private buffer.
+	 * Restore receive credit here, including the cached-POLLED path. Waiting
+	 * for another CQ entry can strand free slots when the receive queue is
+	 * empty and the peer is already waiting for an RNR retry.
+	 */
+	if (krdma_post_recv(cb) < 0)
+		return -STATE_ERROR;
+
 	return real_length;
 }
 
@@ -995,7 +1077,7 @@ static int krdma_post_recv(struct krdma_cb *cb)
 	int ret = 0;
 	int slot;
 	krdma_recv_trans_t *recv_trans;
-	struct ib_recv_wr *bad_wr;
+	const struct ib_recv_wr *bad_wr;
 
 	while ((slot = search_empty_recv_buf(cb, &recv_trans)) != -ENOENT) {
 		build_posted_recv_trans(cb, recv_trans);
@@ -1030,16 +1112,22 @@ int krdma_receive(struct krdma_cb *cb, char *buffer, unsigned long flag,
 
 	BUILD_BUG_ON(sizeof(tx_add_t) < sizeof(imm_t));
 
-	pgprintk("%s: cb %p receive 0x%x\n", __func__, cb, tx_add->txid);
+	// printk("%s: cb %p receive 0x%x\n", __func__, cb, tx_add->txid);
 
-	mutex_lock(&cb->rlock);
+	if (krdma_lock_cancellable(&cb->rlock)) {
+		return -ERESTARTSYS;
+	}
 
 repoll:
+	if (krdma_cancelled()) {
+		mutex_unlock(&cb->rlock);
+		return -ERESTARTSYS;
+	}
 	/* Search in the buffer. */
 	if (search_recv_buf(cb, txid, &recv_trans, POLLED)) {
 		ret = build_krdma_recv_output(cb, recv_trans, buffer, tx_add);
 		mutex_unlock(&cb->rlock);
-		pgprintk("%s: cb %p find 0x%x in buffer\n", __func__, cb, tx_add->txid);
+		// printk("%s: cb %p find 0x%x in buffer\n", __func__, cb, tx_add->txid);
 
 		return ret;
 	}
@@ -1060,7 +1148,9 @@ repoll:
 			if ((flag & SOCK_NONBLOCK) && retry_cnt > 128) {
 				return -EAGAIN;
 			}
-			mutex_lock(&cb->rlock);
+			if (krdma_lock_cancellable(&cb->rlock)) {
+				return -ERESTARTSYS;
+			}
 			goto repoll;
 		}
 		mutex_unlock(&cb->rlock);
@@ -1080,17 +1170,17 @@ repoll:
 
 	/* Not my transaction. */
 	if (txid != 0xFF && recv_txid != txid) {
-		pgprintk("%s: cb %p wish 0x%x is 0x%x\n", __func__, cb, txid, recv_txid);
+		// printk("%s: cb %p wish 0x%x is 0x%x\n", __func__, cb, txid, recv_txid);
 		goto repoll;
 	}
 	else {
 		/* My transaction ! */
-		build_krdma_recv_output(cb, recv_trans, buffer, tx_add);
-		pgprintk("%s: cb %p find my tx 0x%x\n", __func__, cb, tx_add->txid);
+		ret = build_krdma_recv_output(cb, recv_trans, buffer, tx_add);
+		// printk("%s: cb %p find my tx 0x%x\n", __func__, cb, tx_add->txid);
 	}
 
 	mutex_unlock(&cb->rlock);
-	pgprintk("%s: cb %p received 0x%x\n", __func__, cb, txid);
+	// printk("%s: cb %p received 0x%x\n", __func__, cb, txid);
 	return ret >= 0 ? len - (sizeof(tx_add_t) - sizeof(imm_t)) : ret;
 }
 
@@ -1100,18 +1190,30 @@ int krdma_send(struct krdma_cb *cb, const char *buffer, size_t length,
 		unsigned long flag, const tx_add_t *tx_add)
 {
 	int ret = 0;
-	struct ib_send_wr *bad_wr;
+	const struct ib_send_wr *bad_wr;
 	imm_t imm;
 	krdma_send_trans_t *send_trans;
 	uint16_t txid = tx_add->txid;
 	size_t recv_length;
 	int slot;
 
-	mutex_lock(&cb->slock);
+	if (krdma_lock_cancellable(&cb->slock))
+		return -ERESTARTSYS;
+
+	ret = READ_ONCE(cb->send_error);
+	if (ret)
+		goto out_unlock;
+	if (READ_ONCE(cb->state) != KRDMA_CONNECTED) {
+		ret = -EPIPE;
+		goto out_failed;
+	}
 
 	slot = search_empty_send_buf(cb, &send_trans);
+	if (slot < 0) {
+		ret = slot;
+		goto out_failed;
+	}
 	build_posted_send_trans(cb, txid, send_trans);
-	pgprintk("%s: cb %p send 0x%x length %lu\n", __func__, cb, send_trans->txid, length);
 
 	cb->send_trans_buf[slot].send_sge.length = length + (sizeof(tx_add_t) - sizeof(imm_t));
 	cb->send_trans_buf[slot].sq_wr.wr_id = tx_add->txid;
@@ -1121,43 +1223,39 @@ int krdma_send(struct krdma_cb *cb, const char *buffer, size_t length,
 	memcpy(cb->send_trans_buf[slot].send_buf, buffer, length);
 
 	ret = ib_post_send(cb->qp, &cb->send_trans_buf[slot].sq_wr, &bad_wr);
-	if (ret) {
-		mutex_unlock(&cb->slock);
-		printk(KERN_ERR "ib_post_send failed, ret %d\n", ret);
-		return ret;
-	}
+	if (ret)
+		goto out_failed;
 
 	if (unlikely(search_send_buf(cb, txid, &send_trans, POLLED))) {
-		mutex_unlock(&cb->slock);
-		BUG();
+		ret = -EPROTO;
+		goto out_failed;
 	}
 
 	ret = krdma_poll(cb, &imm, &recv_length, true, KRDMA_SEND);
-	if (ret < 0) {
-		mutex_unlock(&cb->slock);
-		printk(KERN_ERR "%s: krdma_poll error, ret %d\n",
-				__func__, ret);
-		return ret;
-	}
+	if (ret < 0)
+		goto out_failed;
 
-	/* Not my transaction, which should not happen. */
-	if (unlikely(ret != txid)) {
-		mutex_unlock(&cb->slock);
-		BUG();
+	if (unlikely(ret != txid ||
+		     !search_send_buf(cb, txid, &send_trans, POSTED))) {
+		ret = -EPROTO;
+		goto out_failed;
 	}
-	/* My transaction! */
-	else {
-		bool searched;
-		searched = search_send_buf(cb, txid, &send_trans, POSTED);
-		if (unlikely(!searched)) {
-			mutex_unlock(&cb->slock);
-			BUG();
-		}
-		build_krdma_send_output(cb, send_trans);
-	}
+	build_krdma_send_output(cb, send_trans);
 	mutex_unlock(&cb->slock);
 
 	pgprintk("%s: cb %p sent 0x%x\n", __func__, cb, txid);
+	return length;
 
-	return ret >= 0 ? length : ret;
+out_failed:
+	/*
+	 * A failed poll does not prove that the HCA has stopped using the
+	 * posted buffer. Quarantine it and reject all subsequent sends.
+	 * krdma_release() destroys the QP before freeing these buffers.
+	 * The latch also lets a receive poll leave instead of waiting forever.
+	 */
+	WRITE_ONCE(cb->send_error, ret);
+	pr_err_ratelimited("%s: connection %p failed, ret %d\n", __func__, cb, ret);
+out_unlock:
+	mutex_unlock(&cb->slock);
+	return ret;
 }

@@ -3,6 +3,23 @@
 
 #include <linux/kvm_host.h>
 #include <linux/jhash.h>
+#include <linux/net.h>
+
+#ifdef IVY_KVM_DSM
+struct dsm_request {
+	unsigned char requester;
+	unsigned char msg_sender;
+	gfn_t gfn;
+	unsigned char req_type;
+	bool is_smm;
+
+	/*
+	 * If version of two pages in different nodes are the same, the contents
+	 * are the same.
+	 */
+	uint16_t version;
+};
+#endif
 
 #define DSM_INITIAL     0
 #define DSM_INVALID     1
@@ -17,16 +34,24 @@
 #define GFN_PRESENT_MASK    (1ULL << 63)
 #define GFN_SMM_MASK        (1ULL << 62)
 
+#ifdef KVM_DSMPF_DEBUG
+#define dsmpf_debug(fmt, ...) printk(KERN_DEBUG "%s: " fmt,		\
+	__func__, ##__VA_ARGS__)
+#else 
+#define dsmpf_debug(fmt, ...) no_printk(KERN_DEBUG "%s: " fmt,		\
+	__func__, ##__VA_ARGS__)
+#endif
+
 #ifdef KVM_DSM_DEBUG
 extern bool kvm_dsm_dbg_verbose;
 #define dsm_debug(fmt, ...) printk(KERN_DEBUG "%s: " fmt,		\
 		__func__, ##__VA_ARGS__)
 #define dsm_debug_v(fmt, ...) do {					\
-		if (kvm_dsm_dbg_verbose) printk(KERN_DEBUG "%s: " fmt,	\
-		__func__, ##__VA_ARGS__); } while (0)
+		if (kvm_dsm_dbg_verbose) printk(KERN_DEBUG "%s(%s:%d): " fmt,	\
+		__func__, __FILE__, __LINE__, ##__VA_ARGS__); } while (0)
 #else
-#define dsm_debug(fmt, ...) no_printk(KERN_DEBUG "%s: " fmt,		\
-		__func__, ##__VA_ARGS__)
+#define dsm_debug(fmt, ...) no_printk(KERN_DEBUG "%s(L%d): " fmt,		\
+		__func__, __LINE__, ##__VA_ARGS__)
 #define dsm_debug_v(fmt, ...) no_printk(KERN_DEBUG "%s: " fmt,		\
 		__func__, ##__VA_ARGS__)
 #endif
@@ -38,31 +63,33 @@ extern bool kvm_dsm_dbg_verbose;
 #define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
 
 struct kvm_network_ops {
-	// int (*send)(kconnection_t *, const char *, size_t, unsigned long,
-	// 		const tx_add_t*);
-	// int (*receive)(kconnection_t *, char *, unsigned long, tx_add_t*);
 	int (*send)(kconnection_t *, const char *, size_t, unsigned long,
-			const uint32_t);
-	int (*receive)(kconnection_t *, char *, unsigned long, uint32_t*);
+			const tx_add_t*);
+	int (*receive)(kconnection_t *, char *, unsigned long, tx_add_t*);
+	// int (*send)(kconnection_t *, const char *, size_t, unsigned long,
+			// const uint32_t);
+	// int (*receive)(kconnection_t *, char *, unsigned long, uint32_t*);
 	int (*connect)(const char *, const char *, kconnection_t **);
 	int (*listen)(const char *, const char *, kconnection_t **);
-	int (*accept)(kconnection_t *, kconnection_t **, unsigned long,bool);
+	// int (*accept)(kconnection_t *, kconnection_t **, unsigned long);
+	int (*accept)(kconnection_t *, kconnection_t **, unsigned long);
 	int (*release)(kconnection_t *);
 };
 
-extern struct kvm_network_ops network_ops;
+const struct kvm_network_ops *kvm_dsm_network_ops(u32 method);
 
 struct dsm_address {
 	const char *host;
 	char port[8];
 };
 
-#define NDSM_CONN_THREADS 8
+/* Request handlers per accepted DSM connection, shared by RDMA and TCP. */
 struct dsm_conn {
 	struct list_head link;
 	struct kvm *kvm;
 	kconnection_t *sock;
-	struct task_struct *threads[NDSM_CONN_THREADS];
+	unsigned int nr_threads;
+	struct task_struct *threads[];
 };
 
 /* mmu.c */
@@ -72,7 +99,7 @@ extern void kvm_dsm_rmap_remove(struct kvm *kvm,struct kvm_dsm_memory_slot *slot
 		gfn_t gfn, hfn_t vfn, unsigned long npages);
 extern void kvm_dsm_free_rmap(struct kvm *kvm,struct kvm_dsm_memory_slot *slot);
 extern gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup,
-		hfn_t vfn, bool *is_smm, int *iter_idx);
+		hfn_t vfn, bool *is_smm, int *iter_idx,struct kvm_memory_slot *memslot);
 extern void kvm_dsm_apply_access_right(struct kvm *kvm,
 		struct kvm_dsm_memory_slot *slot, hfn_t vfn, unsigned long dsm_access);
 
@@ -120,7 +147,7 @@ search_hvaslots(struct kvm_dsm_memslots *slots, hfn_t vfn)
 	    vfn < memslots[slot].base_vfn + memslots[slot].npages)
 		return &memslots[slot];
 
-	while (start < end) {
+	while (start < end) { //?
 		slot = start + (end - start + 1) / 2;
 
 		if (vfn >= memslots[slot].base_vfn)
@@ -156,22 +183,22 @@ int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
 int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
 		unsigned long npages);
 
-void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn);
-void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn);
+void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
+void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
 int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn);
 int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-               int *retry_cnt);
+               int *retry_cnt,struct kvm_memory_slot *memslot);
 
 static inline bool dsm_is_pinned(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-	return slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_read ||
-		slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_write;
+	return atomic_read_acquire(&slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_read) ||
+		atomic_read_acquire(&slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_write);
 }
 
 static inline bool dsm_is_pinned_read(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-	return slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_read &&
-		(slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_write == 0);
+	return atomic_read_acquire(&slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_read) &&
+		(atomic_read_acquire(&slot->vfn_dsm_state[vfn - slot->base_vfn].pinned_write) == 0);
 }
 
 static inline void dsm_pin(struct kvm_dsm_memory_slot *slot, hfn_t vfn, bool write)
@@ -180,11 +207,11 @@ static inline void dsm_pin(struct kvm_dsm_memory_slot *slot, hfn_t vfn, bool wri
 
 	index = vfn - slot->base_vfn;
 	if (write) {
-		slot->vfn_dsm_state[index].pinned_write++;
-		WARN_ON(slot->vfn_dsm_state[index].pinned_write == 0);
+		atomic_add(1, &slot->vfn_dsm_state[index].pinned_write);
+		WARN_ON(atomic_read(&slot->vfn_dsm_state[index].pinned_write) == 0);
 	} else {
-		slot->vfn_dsm_state[index].pinned_read++;
-		WARN_ON(slot->vfn_dsm_state[index].pinned_read == 0);
+		atomic_add(1, &slot->vfn_dsm_state[index].pinned_read);
+		WARN_ON(atomic_read(&slot->vfn_dsm_state[index].pinned_read) == 0);
 	}
 }
 
@@ -194,9 +221,9 @@ static inline void dsm_unpin(struct kvm_dsm_memory_slot *slot, hfn_t vfn, bool w
 
 	index = vfn - slot->base_vfn;
 	if (write)
-		slot->vfn_dsm_state[index].pinned_write--;
+		atomic_fetch_sub_release(1, &slot->vfn_dsm_state[index].pinned_write);
 	else
-		slot->vfn_dsm_state[index].pinned_read--;
+		atomic_fetch_sub_release(1, &slot->vfn_dsm_state[index].pinned_read);
 }
 
 #ifdef IVY_KVM_DSM
@@ -351,16 +378,47 @@ int kvm_write_guest_page_nonlocal(struct kvm *kvm,
  * pass a boolean value to kvm_dsm_release_page to indicate whether it should
  * release the fast_path lock.
  */
+/*
+ * Exclude instruction readers before changing local DSM state or backing data.
+ * A transaction may sleep waiting for another host, so keep only a blocker,
+ * never a spin lock, across it.  Independent invalidate and transaction writers
+ * may overlap: the existing DSM locks still serialize their own operations.
+ */
+static inline void dsm_fetch_block(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+{
+#ifdef IVY_KVM_DSM
+	struct kvm_dsm_info *info = &slot->vfn_dsm_state[vfn - slot->base_vfn];
+
+	write_lock(&info->fetch_lock);
+	info->fetch_writers++;
+	write_unlock(&info->fetch_lock);
+#endif
+}
+
+static inline void dsm_fetch_unblock(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+{
+#ifdef IVY_KVM_DSM
+	struct kvm_dsm_info *info = &slot->vfn_dsm_state[vfn - slot->base_vfn];
+
+	write_lock(&info->fetch_lock);
+	info->fetch_writers--;
+	write_unlock(&info->fetch_lock);
+#endif
+}
+
 static inline void dsm_lock_fast_path(struct kvm_dsm_memory_slot *slot,
 		hfn_t vfn, bool is_server)
 {
 #ifdef IVY_KVM_DSM
 	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_lock);
+	/* Invalidate deliberately does not take dsm_lock(). */
+	if (is_server)
+		dsm_fetch_block(slot, vfn);
 	if (!is_server) {
 		/*
 		 * Only one vCPU can modify this value hence here is no data race.
 		 */
-		slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_locked = true;
+		atomic_set_release(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_locked, true);
 	}
 #endif
 }
@@ -369,13 +427,15 @@ static inline void dsm_unlock_fast_path(struct kvm_dsm_memory_slot *slot,
 		hfn_t vfn, bool is_server)
 {
 #ifdef IVY_KVM_DSM
-	if (!is_server && !slot->vfn_dsm_state[vfn -
-			slot->base_vfn].fast_path_locked) {
+	if (!is_server && !atomic_read(&slot->vfn_dsm_state[vfn -
+			slot->base_vfn].fast_path_locked)) {
 		return;
 	}
+	if (is_server)
+		dsm_fetch_unblock(slot, vfn);
 	mutex_unlock(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_lock);
 	if (!is_server) {
-		slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_locked = false;
+		atomic_set_release(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_locked, false);
 	}
 #endif
 }

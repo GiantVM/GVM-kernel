@@ -22,16 +22,15 @@
 
 #include <linux/kthread.h>
 #include <linux/mmu_context.h>
-#include <linux/jhash.h>
+// #include <linux/jhash.h>
 
-struct kvm_network_ops network_ops;
 
 int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr)
 {
 	if (addr == NULL) {
 		return -EINVAL;
 	}
-	printk("get_dsm_address 34");
+	// printk("get_dsm_address 34");
 	sprintf(addr->port, "%d", 37710 + dsm_id);
 	addr->host = kvm->arch.cluster_iplist[dsm_id];
 
@@ -43,7 +42,7 @@ int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
 {
 	unsigned long i;
 	int ret = 0;
-
+// printk("dsm_create_memslot");
 	slot->vfn_dsm_state = kvm_kvzalloc(npages * sizeof(*slot->vfn_dsm_state));
 	if (!slot->vfn_dsm_state)
 		return -ENOMEM;
@@ -70,6 +69,7 @@ int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
 	for (i = 0; i < npages; i++) {
 #ifdef IVY_KVM_DSM
 		mutex_init(&slot->vfn_dsm_state[i].fast_path_lock);
+		rwlock_init(&slot->vfn_dsm_state[i].fetch_lock);
 #endif
 		mutex_init(&slot->vfn_dsm_state[i].lock);
 	}
@@ -89,7 +89,7 @@ int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
 		unsigned long npages)
 {
 	int ret, i;
-
+// printk("insert_hvaslot");
 	if (slots->used_slots == KVM_MEM_SLOTS_NUM) {
 		printk(KERN_ERR "kvm-dsm: all slots are used, no more space for new hvaslot[%llu,%lu]\n",
 				start, npages);
@@ -102,6 +102,7 @@ int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
 
 	slots->memslots[i].base_vfn = start;
 	slots->memslots[i].npages = npages;
+	printk("kvm-dsm: create new hvaslot[%llu,%lu]\n",start, npages);
 	ret = dsm_create_memslot(&slots->memslots[i], npages);
 	if (ret < 0)
 		return ret;
@@ -109,7 +110,8 @@ int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
 	return 0;
 }
 
-void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, 
+	hfn_t vfn, struct kvm_memory_slot *memslot)
 {
 #ifdef KVM_DSM_DEBUG
 	char cur_comm[TASK_COMM_LEN];
@@ -119,13 +121,15 @@ void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 	int retry_cnt = 0;
 
 	retry_cnt = 0;
-	while (!mutex_trylock(&slot->vfn_dsm_state[vfn -
-				slot->base_vfn].lock)) {
+	while (!mutex_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock)) {
 		usleep_range(10, 10);
 		retry_cnt++;
 		/* ~10s */
 		if (retry_cnt > 1000000) {
-			gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL);
+printk("try to get gfn by vfn %llx and slot_base_vfn(dsm_mem) %llx",vfn,slot->base_vfn);
+			gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL,NULL);
+printk("dsm_lock_retry, get gfn %llx by vfn %llx and slot_base_vfn %llx",
+ gfn,vfn,slot->base_vfn);
 			get_task_comm(cur_comm, current);
 #ifdef CONFIG_DEBUG_MUTEXES
 			get_task_comm(lock_owner_comm, slot->vfn_dsm_state[vfn -
@@ -143,15 +147,23 @@ void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 			retry_cnt = 0;
 		}
 	}
+	// printk("dsm_lock at gfn %llx",vfn - slot->base_vfn);
 
 #else
-	return mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
 #endif
+	dsm_fetch_block(slot, vfn);
 }
 
-void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
+		struct kvm_memory_slot *memslot)
 {
-	return mutex_unlock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+	gfn_t gfn = vfn - slot->base_vfn;
+	if (memslot != NULL)
+		gfn += memslot->base_gfn;
+	// printk("dsm_unlock at gfn %llx",gfn);
+	dsm_fetch_unblock(slot, slot->base_vfn + gfn);
+	mutex_unlock(&slot->vfn_dsm_state[gfn].lock);
 }
 
 int __kvm_dsm_trylock(struct mutex *l)
@@ -169,11 +181,15 @@ int __kvm_dsm_trylock(struct mutex *l)
 
 int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-       return __kvm_dsm_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+       int ret = __kvm_dsm_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+
+       if (ret > 0)
+               dsm_fetch_block(slot, vfn);
+       return ret;
 }
 
 int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-               int *retry_cnt)
+               int *retry_cnt, struct kvm_memory_slot *memslot)
 {
 #ifdef KVM_DSM_DEBUG
        int ret;
@@ -181,7 +197,7 @@ int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t
 #ifdef CONFIG_DEBUG_MUTEXES
        char lock_owner_comm[TASK_COMM_LEN];
 #endif
-       gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL);
+       gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL,NULL);
 
        ret = dsm_trylock(kvm, slot, vfn);
        if (ret == -EAGAIN && retry_cnt) {
@@ -287,8 +303,8 @@ void dsm_set_twin_conditionally(struct kvm_dsm_memory_slot *slot,
 	char *twin = dsm_get_twin(slot, vfn);
 #ifdef KVM_DSM_PF_PROFILE
 	unsigned long index = vfn - slot->base_vfn;
-	if (slot->vfn_dsm_state[index].read_pf
-			+ slot->vfn_dsm_state[index].write_pf <= 20) {
+	if (READ_ONCE(slot->vfn_dsm_state[index].read_pf)
+			+ READ_ONCE(slot->vfn_dsm_state[index].write_pf) <= 20) {
 		enable_diff = false;
 	}
 #endif
@@ -327,7 +343,7 @@ int kvm_dsm_connect(struct kvm *kvm, int dest_id, kconnection_t **conn_sock)
 		return ret;
 	}
 
-	ret = network_ops.connect(addr.host, addr.port, conn_sock);
+	ret = kvm->arch.dsm_network_ops->connect(addr.host, addr.port, conn_sock);
 	if (ret < 0) {
 		printk(KERN_ERR "kvm-dsm: node-%d failed to connect to node-%d\n",
 				kvm->arch.dsm_id, dest_id);
@@ -373,12 +389,16 @@ void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 	kvm->stat.total_tx_bytes += resp_len;
 
 	index = vfn - slot->base_vfn;
+	/* Already serialized by the caller's per-page DSM lock. Diagnostic
+	 * readers take approximate snapshots; no atomic RMW is necessary. */
 	if (write) {
-		slot->vfn_dsm_state[index].write_pf++;
-		WARN_ON(slot->vfn_dsm_state[index].write_pf == 0);
+		u32 count = READ_ONCE(slot->vfn_dsm_state[index].write_pf);
+		if (count != U32_MAX)
+			WRITE_ONCE(slot->vfn_dsm_state[index].write_pf, count + 1);
 	} else {
-		slot->vfn_dsm_state[index].read_pf++;
-		WARN_ON(slot->vfn_dsm_state[index].read_pf == 0);
+		u32 count = READ_ONCE(slot->vfn_dsm_state[index].read_pf);
+		if (count != U32_MAX)
+			WRITE_ONCE(slot->vfn_dsm_state[index].read_pf, count + 1);
 	}
 }
 
@@ -413,23 +433,23 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 			slot = &slots->memslots[j];
 			for (k = 0; k < slot->npages; k++) {
 				info = &slot->vfn_dsm_state[k];
-				if (info->read_pf > read_faults && (i == 0 ||
-							info->read_pf < read_most[i - 1].read_pf)) {
-					read_faults = info->read_pf;
-					read_most[i].read_pf = info->read_pf;
-					read_most[i].write_pf = info->write_pf;
+				if (READ_ONCE(info->read_pf) > read_faults && (i == 0 ||
+							READ_ONCE(info->read_pf) < read_most[i - 1].read_pf)) {
+					read_faults = READ_ONCE(info->read_pf);
+					read_most[i].read_pf = READ_ONCE(info->read_pf);
+					read_most[i].write_pf = READ_ONCE(info->write_pf);
 					read_most[i].vfn = slot->base_vfn + k;
 					read_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &read_most[i].is_smm, NULL);
+							slot->base_vfn + k, &read_most[i].is_smm, NULL,NULL);
 				}
-				if (info->write_pf > write_faults && (i == 0 ||
-							info->write_pf < write_most[i - 1].write_pf)) {
-					write_faults = info->write_pf;
-					write_most[i].read_pf = info->read_pf;
-					write_most[i].write_pf = info->write_pf;
+				if (READ_ONCE(info->write_pf) > write_faults && (i == 0 ||
+							READ_ONCE(info->write_pf) < write_most[i - 1].write_pf)) {
+					write_faults = READ_ONCE(info->write_pf);
+					write_most[i].read_pf = READ_ONCE(info->read_pf);
+					write_most[i].write_pf = READ_ONCE(info->write_pf);
 					write_most[i].vfn = slot->base_vfn + k;
 					write_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &write_most[i].is_smm, NULL);
+							slot->base_vfn + k, &write_most[i].is_smm, NULL,NULL);
 				}
 			}
 		}

@@ -218,7 +218,7 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 		return -EINVAL;
 
 	if (dest_id == kvm->arch.dsm_id) {
-		printk("%s: kvm[%d] gfn %llu type %s\n", __func__, kvm->arch.dsm_id,
+		printk("%s: kvm[%d] gfn 0x%llx type %s\n", __func__, kvm->arch.dsm_id,
 				req->gfn, req_desc[req->req_type]);
 		BUG();
 	}
@@ -256,13 +256,13 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 	else {
 		length = sizeof(struct dsm_request);
 	}
-	ret = network_ops.send(*conn_sock, (const char *)req, length, 0, &tx_add);
+	ret = kvm->arch.dsm_network_ops->send(*conn_sock, (const char *)req, length, 0, &tx_add);
 	if (ret < 0)
 		goto done;
 
 #ifdef KVM_DSM_DEBUG
 retry:
-	ret = network_ops.receive(*conn_sock, data, SOCK_NONBLOCK, &tx_add);
+	ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, SOCK_NONBLOCK, &tx_add);
 	if (ret == -EAGAIN) {
 		retry_cnt++;
 		usleep_range(10, 10);
@@ -270,7 +270,7 @@ retry:
 			char comm[TASK_COMM_LEN];
 			get_task_comm(comm, current);
 			printk(KERN_ERR "%s: kvm[%d->%d] waiting timeout task %s DEADLOCK on "
-					"gfn %llu caller %pf\n",
+					"gfn 0x%llx caller %pf\n",
 				__func__, kvm->arch.dsm_id, dest_id, comm, req->gfn,
 				__builtin_return_address(0));
 			retry_cnt = 0;
@@ -278,7 +278,7 @@ retry:
 		goto retry;
 	}
 #else
-	ret = network_ops.receive(*conn_sock, data, 0, &tx_add);
+	ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, 0, &tx_add);
 #endif
 	if (ret < 0)
 		goto done;
@@ -912,7 +912,7 @@ int tardis_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 			if (!is_owner && is_readable) {
 				ret = delete_from_expiration_list(kvm, memslot, gfn);
 				if (unlikely(ret == -ENOENT)) {
-					printk(KERN_ERR "%s: kvm[%d] gfn[%llu] vfn[%llu] not found in expiration list\n", __func__,
+					printk(KERN_ERR "%s: kvm[%d] gfn[0x%llx] vfn[%llu] not found in expiration list\n", __func__,
 							kvm->arch.dsm_id, gfn, vfn);
 					BUG();
 				}
@@ -1023,7 +1023,7 @@ retry:
 		if (retry_cnt > 10240) {
 			tx_add->owner = kvm->arch.dsm_id;
 			tx_add->aborted = true;
-			ret = network_ops.send(conn_sock, page, 0, 0, tx_add);
+			ret = kvm->arch.dsm_network_ops->send(conn_sock, page, 0, 0, tx_add);
 			return ret;
 		}
 		goto retry;
@@ -1111,7 +1111,7 @@ retry:
 	tx_add->rts = resp.rts;
 	tx_add->owner = resp.owner;
 	tx_add->aborted = resp.aborted;
-	ret = network_ops.send(conn_sock, page, length, 0, tx_add);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		goto out;
 	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x "
@@ -1142,7 +1142,7 @@ retry:
 		if (retry_cnt > 10240) {
 			tx_add->owner = kvm->arch.dsm_id;
 			tx_add->aborted = true;
-			ret = network_ops.send(conn_sock, page, 0, 0, tx_add);
+			ret = kvm->arch.dsm_network_ops->send(conn_sock, page, 0, 0, tx_add);
 			return ret;
 		}
 		goto retry;
@@ -1239,7 +1239,7 @@ retry:
 	tx_add->rts = resp.rts;
 	tx_add->owner = resp.owner;
 	tx_add->aborted = resp.aborted;
-	ret = network_ops.send(conn_sock, page, length, 0, tx_add);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		goto out;
 	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x "
@@ -1371,7 +1371,7 @@ retry2:
 		}
 		dsm_unlock(kvm, slot, vfn);
 	}
-	ret = network_ops.send(conn_sock, buffer, resp_len + pages_offset, 0, tx_add);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, buffer, resp_len + pages_offset, 0, tx_add);
 out:
 	vfree(buffer);
 	return ret;
@@ -1418,7 +1418,7 @@ int tardis_kvm_dsm_handle_req(void *data)
 			goto out;
 		}
 
-		len = network_ops.receive(conn_sock, (char*)req, 0, &tx_add);
+		len = kvm->arch.dsm_network_ops->receive(conn_sock, (char*)req, 0, &tx_add);
 		if (len != -EAGAIN && len <= 0) {
 			ret = len;
 			goto out;
@@ -1447,7 +1447,7 @@ retry_handle_req:
 			vfn = __gfn_to_vfn_memslot(memslot, req->gfn);
 			slot = gfn_to_hvaslot(kvm, memslot, req->gfn);
 			if (!slot) {
-				printk(KERN_WARNING "%s: kvm %d slot of gfn %llu doesn't exist!\n",
+				printk(KERN_WARNING "%s: kvm %d slot of gfn 0x%llx doesn't exist!\n",
 						__func__, kvm->arch.dsm_id, req->gfn);
 				srcu_read_unlock(&kvm->srcu, idx);
 				schedule();

@@ -22,9 +22,15 @@
 #include "dsm-util.h"
 #include "ivy.h"
 #include "mmu.h"
+#include "gvm-trace.h"
 
 #include <linux/kthread.h>
 #include <linux/mmu_context.h>
+
+static uint64_t dsm_page_fault_counter = 0;
+static u64 total_time=0;
+static uint64_t write_req_counter = 0;
+static uint64_t read_req_counter = 0;
 
 enum kvm_dsm_request_type {
 	DSM_REQ_INVALIDATE,
@@ -54,19 +60,118 @@ static inline void dsm_clear_copyset(struct kvm_dsm_memory_slot *slot, hfn_t vfn
  * this invalidate request.
  * @msg_sender: the real message sender.
  */
-struct dsm_request {
-	unsigned char requester;
-	unsigned char msg_sender;
-	gfn_t gfn;
-	unsigned char req_type;
-	bool is_smm;
 
-	/*
-	 * If version of two pages in different nodes are the same, the contents
-	 * are the same.
-	 */
-	uint16_t version;
+
+
+/*
+ * Initial page homes. DSM page state starts zeroed, so every page is initially
+ * owned by node 0: node 0 initialises an untouched page locally, every other
+ * node fetches it (a full page) from node 0 on first touch, although guest RAM
+ * that no QEMU wrote before boot is still zero everywhere. With
+ * gvm_dsm_home="START-END@ID[,...]" (guest frame numbers, END exclusive; set at
+ * load time, identical on all nodes) an untouched page in [START,END) is
+ * initialised locally by node ID and other nodes ask ID for it; everything
+ * else is unchanged (stored probOwner of untouched pages stays 0). Use it only
+ * for guest RAM that QEMU on nodes other than ID does not initialise, e.g. the
+ * RAM of the guest NUMA node that runs on node ID.
+ */
+#define DSM_HOME_MAX 8
+static struct { gfn_t start, end; int id; } dsm_homes[DSM_HOME_MAX];
+static int dsm_nr_homes;
+
+static int dsm_home_param_set(const char *val, const struct kernel_param *kp)
+{
+	char *buf, *cur, *tok;
+	int n = 0, ret = 0;
+
+	buf = kstrdup(val, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	cur = strim(buf);
+	while ((tok = strsep(&cur, ",")) && *tok) {
+		unsigned long long a, b;
+		int id;
+
+		if (n == DSM_HOME_MAX || sscanf(tok, "%llx-%llx@%d", &a, &b, &id) != 3 ||
+		    a >= b || id < 0 || id >= DSM_MAX_INSTANCES) {
+			ret = -EINVAL;
+			break;
+		}
+		dsm_homes[n].start = a;
+		dsm_homes[n].end = b;
+		dsm_homes[n].id = id;
+		n++;
+	}
+	if (!ret)
+		dsm_nr_homes = n;
+	kfree(buf);
+	return ret;
+}
+
+static int dsm_home_param_get(char *buf, const struct kernel_param *kp)
+{
+	int i, len = 0;
+
+	for (i = 0; i < dsm_nr_homes; i++)
+		len += sysfs_emit_at(buf, len, "%s%llx-%llx@%d", i ? "," : "",
+				     (unsigned long long)dsm_homes[i].start,
+				     (unsigned long long)dsm_homes[i].end, dsm_homes[i].id);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static const struct kernel_param_ops dsm_home_param_ops = {
+	.set = dsm_home_param_set,
+	.get = dsm_home_param_get,
 };
+module_param_cb(gvm_dsm_home, &dsm_home_param_ops, NULL, 0444);
+
+static inline int dsm_home(gfn_t gfn)
+{
+	int i;
+
+	for (i = 0; i < dsm_nr_homes; i++)
+		if (gfn >= dsm_homes[i].start && gfn < dsm_homes[i].end)
+			return dsm_homes[i].id;
+	return 0;
+}
+
+/* Untouched page that this node initialises locally. */
+static inline bool dsm_initial_mine(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
+		hfn_t vfn, gfn_t gfn)
+{
+	return dsm_is_initial(slot, vfn) && dsm_home(gfn) == kvm->arch.dsm_id;
+}
+
+/* Where to send a request: the home of an untouched page, else probOwner. */
+static inline int dsm_route_owner(struct kvm_dsm_memory_slot *slot, hfn_t vfn, gfn_t gfn)
+{
+	return dsm_is_initial(slot, vfn) ? dsm_home(gfn) : dsm_get_prob_owner(slot, vfn);
+}
+
+/*
+ * Zero-page responses (gvm_dsm_zero_resp): a page response whose content is
+ * all zero is sent as DSM_ZERO_LEN bytes and expanded by the requester. Only
+ * page-sized responses are affected (0 still means "your copy is current").
+ */
+static bool gvm_dsm_zero_resp;
+module_param(gvm_dsm_zero_resp, bool, 0644);
+#define DSM_ZERO_LEN 1
+
+static inline int dsm_maybe_zero(const char *page, int length)
+{
+	if (READ_ONCE(gvm_dsm_zero_resp) && length == PAGE_SIZE &&
+	    !memchr_inv(page, 0, PAGE_SIZE))
+		return DSM_ZERO_LEN;
+	return length;
+}
+
+static inline int dsm_expand_zero(char *page, int length)
+{
+	if (length != DSM_ZERO_LEN)
+		return length;
+	memset(page, 0, PAGE_SIZE);
+	return PAGE_SIZE;
+}
 
 struct dsm_response {
 	copyset_t inv_copyset;
@@ -114,28 +219,33 @@ static int kvm_dsm_fetch(struct kvm *kvm, uint16_t dest_id, bool from_server,
 		mutex_unlock(&kvm->arch.conn_init_lock);
 	}
 
-	dsm_debug_v("kvm[%d] sent request[0x%x] to kvm[%d] req_type[%s] gfn[%llu,%d]",
+	dsm_debug_v("kvm[%d] sent request[0x%x] to kvm[%d] req_type[%s] gfn[0x%llx,%d]",
 			kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
 			req->gfn, req->is_smm);
-
-	ret = network_ops.send(*conn_sock, (const char *)req, sizeof(struct
+	// printk("kvm[%d] sent request[0x%x] to kvm[%d] req_type[%s] gfn[0x%llx,%d]",
+		// kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
+		// req->gfn, req->is_smm);
+// 
+	ret = kvm->arch.dsm_network_ops->send(*conn_sock, (const char *)req, sizeof(struct
 				dsm_request), 0, &tx_add);
-	if (ret < 0)
+	if (ret < 0) {
+		dsm_debug_v("send request to kvm %d failed\n", dest_id);
 		goto done;
+	}
 
 	retry_cnt = 0;
 	if (req->req_type == DSM_REQ_INVALIDATE) {
-		ret = network_ops.receive(*conn_sock, data, 0, (uint32_t *)&tx_add);
+		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, 0, &tx_add);
 	}
 	else {
 retry:
-		ret = network_ops.receive(*conn_sock, data, SOCK_NONBLOCK, (uint32_t *)&tx_add);
+		ret = kvm->arch.dsm_network_ops->receive(*conn_sock, data, SOCK_NONBLOCK, &tx_add);
 		if (ret == -EAGAIN) {
 			retry_cnt++;
 			if (retry_cnt > 100000) {
-				printk("%s: DEADLOCK kvm %d wait for gfn %llu response from "
+				dsm_debug_v("%s: DEADLOCK kvm %d wait for gfn 0x%llx response from "
 						"kvm %d for too LONG",
-						__func__, kvm->arch.dsm_id, req->gfn, dest_id);
+						kvm->arch.dsm_id, req->gfn, dest_id);
 				retry_cnt = 0;
 			}
 			goto retry;
@@ -144,9 +254,17 @@ retry:
 		resp->version = tx_add.version;
 	}
 	if (ret < 0)
+	{
+		dsm_debug_v("receive response from kvm %d failed\n", dest_id);
 		goto done;
+	}
 
 done:
+	dsm_debug_v("kvm[%d] received response[0x%x] from kvm[%d] req_type[%s] gfn[0x%llx,%d] hash: 0x%x, ret=%d",
+			kvm->arch.dsm_id, tx_add.txid, dest_id, req_desc[req->req_type],
+			req->gfn, req->is_smm, jhash(data, ret, JHASH_INITVAL), ret);
+	const u8 *data_u8 = data;
+	dsm_debug_v("data content: %02x %02x %02x %02x %02x %02x %02x %02x\n",data_u8[0], data_u8[1], data_u8[2], data_u8[3], data_u8[4], data_u8[5], data_u8[6], data_u8[7]);
 	return ret;
 }
 
@@ -198,7 +316,6 @@ static int dsm_handle_invalidate_req(struct kvm *kvm, kconnection_t *conn_sock,
 {
 	int ret = 0;
 	char r;
-
 	if (dsm_is_pinned(slot, vfn) && !kvm->arch.dsm_stopped) {
 		*retry = true;
 		dsm_debug("kvm[%d] REQ_INV blocked by pinned gfn[%llu,%d], sleep then retry\n",
@@ -227,12 +344,15 @@ static int dsm_handle_invalidate_req(struct kvm *kvm, kconnection_t *conn_sock,
 
 	dsm_change_state(slot, vfn, DSM_INVALID);
 	kvm_dsm_apply_access_right(kvm, slot, vfn, DSM_INVALID);
+	unsigned char old_owner = dsm_get_prob_owner(slot, vfn);
 	dsm_set_prob_owner(slot, vfn, req->msg_sender);
+	dsm_debug_v("kvm[%d](INV) changed owner of gfn[%llu,%d] "
+				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+				req->is_smm, old_owner, req->msg_sender);
 	dsm_clear_copyset(slot, vfn);
-	ret = network_ops.send(conn_sock, &r, 1, 0, tx_add);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, &r, 1, 0, tx_add);
 
 	dsm_unlock_fast_path(slot, vfn, true);
-
 	return ret < 0 ? ret : 0;
 }
 
@@ -258,10 +378,14 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 		BUG_ON(dsm_get_prob_owner(slot, vfn) != kvm->arch.dsm_id);
 
 		/* I'm owner */
+		int old_owner = dsm_get_prob_owner(slot, vfn);
 		dsm_set_prob_owner(slot, vfn, req->msg_sender);
 		dsm_debug_v("kvm[%d](M1) changed owner of gfn[%llu,%d] "
 				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
-				req->is_smm, kvm->arch.dsm_id, req->msg_sender);
+				req->is_smm, old_owner, req->msg_sender);
+		// printk("kvm[%d](M1) changed owner of gfn[%llu,%d] "
+		// "from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+		// req->is_smm, kvm->arch.dsm_id, req->msg_sender);
 		dsm_change_state(slot, vfn, DSM_INVALID);
 		kvm_dsm_apply_access_right(kvm, slot, vfn, DSM_INVALID);
 		/* Send back copyset to new owner. */
@@ -272,14 +396,19 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 		if (ret < 0)
 			return ret;
 	}
-	else if (dsm_is_initial(slot, vfn) && kvm->arch.dsm_id == 0) {
+	else if (dsm_initial_mine(kvm, slot, vfn, req->gfn)) {
 		/* Send back a dummy copyset. */
 		resp.inv_copyset = 0;
 		resp.version = dsm_get_version(slot, vfn);
 		ret = kvm_read_guest_page_nonlocal(kvm, memslot, req->gfn, page, 0, PAGE_SIZE);
 		if (ret < 0)
 			return ret;
+		int old_owner = dsm_get_prob_owner(slot, vfn);
+		length = PAGE_SIZE;
 		dsm_set_prob_owner(slot, vfn, req->msg_sender);
+		dsm_debug_v("kvm[%d](303) changed owner of gfn[%llu,%d] "
+				"from kvm[%d] to kvm[%d]\n", old_owner, req->gfn,
+				req->is_smm, kvm->arch.dsm_id, req->msg_sender);
 		dsm_change_state(slot, vfn, DSM_INVALID);
 	}
 	else {
@@ -291,7 +420,7 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 			.is_smm = req->is_smm,
 			.version = req->version,
 		};
-		owner = dsm_get_prob_owner(slot, vfn);
+		owner = dsm_route_owner(slot, vfn, req->gfn);
 		ret = length = kvm_dsm_fetch(kvm, owner, true, &new_req, page, &resp);
 		if (ret < 0)
 			return ret;
@@ -302,6 +431,9 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 		dsm_debug_v("kvm[%d](M3) changed owner of gfn[%llu,%d] "
 				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
 				req->is_smm, owner, req->msg_sender);
+		dsm_debug_v("kvm[%d](M3) changed owner of gfn[%llu,%d] "
+		"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+		req->is_smm, owner, req->msg_sender);
 
 		clear_bit(kvm->arch.dsm_id, &resp.inv_copyset);
 	}
@@ -313,12 +445,16 @@ static int dsm_handle_write_req(struct kvm *kvm, kconnection_t *conn_sock,
 
 	tx_add->inv_copyset = resp.inv_copyset;
 	tx_add->version = resp.version;
-	ret = network_ops.send(conn_sock, page, length, 0, tx_add);
+	length = dsm_maybe_zero(page, length);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		return ret;
 	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x\n",
 			kvm->arch.dsm_id, req->gfn, req->is_smm, req->requester, length,
 			jhash(page, length, JHASH_INITVAL));
+	// printk("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x\n",
+		// kvm->arch.dsm_id, req->gfn, req->is_smm, req->requester, length,
+		// jhash(page, length, JHASH_INITVAL));
 	return 0;
 }
 
@@ -351,20 +487,27 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 		.version = 0,
 	};
 
-	if (dsm_is_pinned_read(slot, vfn) && !kvm->arch.dsm_stopped) {
+	/* READ transfers ownership too: both DMA pin modes must exclude it. */
+	if (dsm_is_pinned(slot, vfn) && !kvm->arch.dsm_stopped) {
 		*retry = true;
-		dsm_debug("kvm[%d] REQ_READ blocked by pinned gfn[%llu,%d], sleep then retry\n",
+		dsm_debug("kvm[%d] REQ_READ blocked by pinned gfn[0x%llx,%d], sleep then retry\n",
 				kvm->arch.dsm_id, req->gfn, req->is_smm);
 		return 0;
 	}
 
-	if ((is_owner = dsm_is_owner(slot, vfn))) {
+	is_owner = dsm_is_owner(slot, vfn);
+	dsm_debug_v("kvm[%d] dsm_is_owner(slot={base_vfn=0x%llx, npages=0x%llx}, vfn=0x%llx)=%d\n", kvm->arch.dsm_id,
+			(u64)slot->base_vfn, (u64)slot->npages, (u64)vfn, is_owner);
+	if (is_owner) {
 		BUG_ON(dsm_get_prob_owner(slot, vfn) != kvm->arch.dsm_id);
-
+		int old_owner = dsm_get_prob_owner(slot, vfn);
 		dsm_set_prob_owner(slot, vfn, req->msg_sender);
 		dsm_debug_v("kvm[%d](S1) changed owner of gfn[%llu,%d] "
 				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
-				req->is_smm, kvm->arch.dsm_id, req->msg_sender);
+				req->is_smm, old_owner, req->msg_sender);
+		// printk("kvm[%d](S1) changed owner of gfn[%llu,%d] "
+		// "from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+		// req->is_smm, kvm->arch.dsm_id, req->msg_sender);
 		/* TODO: if modified */
 		dsm_change_state(slot, vfn, DSM_SHARED);
 		kvm_dsm_apply_access_right(kvm, slot, vfn, DSM_SHARED);
@@ -380,14 +523,20 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 		BUG_ON(!(test_bit(kvm->arch.dsm_id, &resp.inv_copyset)));
 		resp.version = dsm_get_version(slot, vfn);
 	}
-	else if (dsm_is_initial(slot, vfn) && kvm->arch.dsm_id == 0) {
+	else if (dsm_initial_mine(kvm, slot, vfn, req->gfn)) {
 		ret = kvm_read_guest_page_nonlocal(kvm, memslot, req->gfn, page, 0, PAGE_SIZE);
+		dsm_debug_v("kvm_read_guest_page_nonlocal = %d\n", ret);
 		if (ret < 0)
 			goto out;
-
+		dsm_debug_v("page content: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				page[0], page[1], page[2], page[3], page[4], page[5], page[6], page[7]);
 		dsm_set_prob_owner(slot, vfn, req->msg_sender);
+		dsm_debug_v("kvm[%d](read_handle) changed owner of gfn[%llu,%d] "
+				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+				req->is_smm, 0, req->msg_sender);
 		dsm_change_state(slot, vfn, DSM_SHARED);
 		dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
+		length = PAGE_SIZE;
 		resp.inv_copyset = *dsm_get_copyset(slot, vfn);
 		resp.version = dsm_get_version(slot, vfn);
 	}
@@ -400,7 +549,7 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 			.is_smm = req->is_smm,
 			.version = req->version,
 		};
-		owner = dsm_get_prob_owner(slot, vfn);
+		owner = dsm_route_owner(slot, vfn, req->gfn);
 		ret = length = kvm_dsm_fetch(kvm, owner, true, &new_req, page, &resp);
 		if (ret < 0)
 			goto out;
@@ -411,22 +560,29 @@ static int dsm_handle_read_req(struct kvm *kvm, kconnection_t *conn_sock,
 		dsm_debug_v("kvm[%d](S3) changed owner of gfn[%llu,%d] vfn[%llu] "
 				"from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
 				req->is_smm, vfn, owner, req->msg_sender);
+		// printk("kvm[%d](S3) changed owner of gfn[%llu,%d] vfn[%llu] "
+		// "from kvm[%d] to kvm[%d]\n", kvm->arch.dsm_id, req->gfn,
+		// req->is_smm, vfn, owner, req->msg_sender);
 	}
 
 	if (is_owner) {
 		length = dsm_encode_diff(slot, vfn, req->msg_sender, page, memslot,
 				req->gfn, req->version);
+		// printk("gvmdebug kvm[%d] encode diff (len=%d)\n", kvm->arch.dsm_id, length);
 	}
 
 	tx_add->inv_copyset = resp.inv_copyset;
 	tx_add->version = resp.version;
-	ret = network_ops.send(conn_sock, page, length, 0, tx_add);
+	length = dsm_maybe_zero(page, length);
+	ret = kvm->arch.dsm_network_ops->send(conn_sock, page, length, 0, tx_add);
 	if (ret < 0)
 		goto out;
-	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x\n",
+	dsm_debug_v("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x,network_sent %d\n",
 			kvm->arch.dsm_id, req->gfn, req->is_smm, req->requester, length,
-			jhash(page, length, JHASH_INITVAL));
-
+			jhash(page, length, JHASH_INITVAL),ret);
+	// printk("kvm[%d] sent page[%llu,%d] to kvm[%d] length %d hash: 0x%x\n",
+		// kvm->arch.dsm_id, req->gfn, req->is_smm, req->requester, length,
+		// jhash(page, length, JHASH_INITVAL));
 out:
 	return ret;
 }
@@ -434,7 +590,6 @@ out:
 int ivy_kvm_dsm_handle_req(void *data)
 {
 	int ret = 0, idx;
-	printk("handle dsm req");
 
 	struct dsm_conn *conn = (struct dsm_conn *)data;
 	struct kvm *kvm = conn->kvm;
@@ -466,7 +621,7 @@ int ivy_kvm_dsm_handle_req(void *data)
 			goto out;
 		}
 
-		len = network_ops.receive(conn_sock, (char*)&req, 0, (uint32_t*)&tx_add);
+		len = kvm->arch.dsm_network_ops->receive(conn_sock, (char*)&req, 0, &tx_add);
 		BUG_ON(len > 0 && len != sizeof(struct dsm_request));
 
 		if (len <= 0) {
@@ -486,7 +641,7 @@ retry_handle_req:
 		 */
 		if (!memslot || memslot->id >= KVM_USER_MEM_SLOTS ||
 				memslot->flags & KVM_MEMSLOT_INVALID) {
-			printk(KERN_WARNING "%s: kvm %d invalid gfn %llu!\n",
+			printk(KERN_WARNING "%s: kvm %d invalid gfn 0x%llx!\n",
 					__func__, kvm->arch.dsm_id, req.gfn);
 			srcu_read_unlock(&kvm->srcu, idx);
 			schedule();
@@ -496,7 +651,7 @@ retry_handle_req:
 		vfn = __gfn_to_vfn_memslot(memslot, req.gfn);
 		slot = gfn_to_hvaslot(kvm, memslot, req.gfn);
 		if (!slot) {
-			printk(KERN_WARNING "%s: kvm %d slot of gfn %llu doesn't exist!\n",
+			printk(KERN_WARNING "%s: kvm %d slot of gfn 0x%llx doesn't exist!\n",
 					__func__, kvm->arch.dsm_id, req.gfn);
 			srcu_read_unlock(&kvm->srcu, idx);
 			schedule();
@@ -508,6 +663,12 @@ retry_handle_req:
 				kvm->arch.dsm_id, tx_add.txid, req.msg_sender, req.requester,
 				req_desc[req.req_type], req.gfn, req.is_smm, vfn, req.version,
 				dsm_get_version(slot, vfn));
+		// printk("kvm[%d] received request[0x%x] from kvm[%d->%d] req_type[%s] "
+		// "gfn[%llu,%d] vfn[%llu] version %d myversion %d\n",
+		// kvm->arch.dsm_id, tx_add.txid, req.msg_sender, req.requester,
+		// req_desc[req.req_type], req.gfn, req.is_smm, vfn, req.version,
+		// dsm_get_version(slot, vfn));
+
 
 		BUG_ON(dsm_is_initial(slot, vfn) && dsm_get_prob_owner(slot, vfn) != 0);
 		/*
@@ -519,19 +680,20 @@ retry_handle_req:
 		 * request and finds whether there's some more requests.
 		 */
 		if (req.req_type != DSM_REQ_INVALIDATE) {
-			dsm_lock(kvm, slot, vfn);
+			dsm_lock(kvm, slot, vfn,NULL);
 		}
 
 		switch (req.req_type) {
 		case DSM_REQ_INVALIDATE:
 			ret = dsm_handle_invalidate_req(kvm, conn_sock, memslot, slot, &req,
 					&retry, vfn, page, &tx_add);
+			
 			if (ret < 0)
 				goto out_unlock;
 			break;
 
 		case DSM_REQ_WRITE:
-			printk("write req");
+			// printk("write req");
 			ret = dsm_handle_write_req(kvm, conn_sock, memslot, slot, &req,
 					&retry, vfn, page, &tx_add);
 			if (ret < 0)
@@ -539,7 +701,6 @@ retry_handle_req:
 			break;
 
 		case DSM_REQ_READ:
-			printk("read req");
 			ret = dsm_handle_read_req(kvm, conn_sock, memslot, slot, &req,
 					&retry, vfn, page, &tx_add);
 			if (ret < 0)
@@ -550,12 +711,12 @@ retry_handle_req:
 			BUG();
 		}
 
-		/* Once a request has been completed, this node isn't owner then. */
-		if (req.req_type != DSM_REQ_INVALIDATE)
+		/* A pin-blocked retry has not transferred ownership or copies. */
+		if (req.req_type != DSM_REQ_INVALIDATE && !retry)
 			dsm_clear_copyset(slot, vfn);
 
 		if (req.req_type != DSM_REQ_INVALIDATE)
-			dsm_unlock(kvm, slot, vfn);
+			dsm_unlock(kvm, slot, vfn,NULL);
 
 		srcu_read_unlock(&kvm->srcu, idx);
 
@@ -567,7 +728,7 @@ retry_handle_req:
 	}
 out_unlock:
 	if (req.req_type != DSM_REQ_INVALIDATE)
-		dsm_unlock(kvm, slot, vfn);
+		dsm_unlock(kvm, slot, vfn,NULL);
 	srcu_read_unlock(&kvm->srcu, idx);
 out:
 	kfree(page);
@@ -632,6 +793,10 @@ static bool is_fast_path(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 	}
 	return false;
 }
+void clean_couter(void) {
+	dsm_page_fault_counter = 0;
+	total_time=0;
+}
 
 /*
  * copyset rules:
@@ -654,7 +819,9 @@ static bool is_fast_path(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		gfn_t gfn, bool is_smm, int write)
 {
-	printk("ivy_page_fault");
+	// printk("ivy_page_fault return ACC_ALL for test");
+	// return ACC_ALL;
+	
 	int ret, resp_len = 0;
 	struct kvm_dsm_memory_slot *slot;
 	hfn_t vfn;
@@ -666,8 +833,6 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 	vfn = __gfn_to_vfn_memslot(memslot, gfn);
 	slot = gfn_to_hvaslot(kvm, memslot, gfn);
 
-printk("ivy_page_fault 669");
-
 	if (is_fast_path(kvm, slot, vfn, write)) {
 		if (write) {
 			return ACC_ALL;
@@ -676,23 +841,32 @@ printk("ivy_page_fault 669");
 			return ACC_EXEC_MASK | ACC_USER_MASK;
 		}
 	}
+	/* Diagnostic event after the local fast path, under the DSM page lock. */
+	trace_gvm_dsm_request(kvm->arch.dsm_id, gfn, write, dsm_is_initial(slot, vfn));
+
 
 	BUG_ON(dsm_is_initial(slot, vfn) && dsm_get_prob_owner(slot, vfn) != 0);
-
-printk("ivy_page_fault 682");
 
 	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
 	if (page == NULL) {
 		ret = -ENOMEM;
+		printk(KERN_WARNING "%s: kvm %d failed to allocate page buffer 719\n",
+				__func__, kvm->arch.dsm_id);
 		goto out_error;
 	}
+	dsm_page_fault_counter++;
+	dsmpf_debug("dsm_pf_total: %llu\n",dsm_page_fault_counter);
 
+	ktime_t handle_start,handle_end;
+	s64 handle_time;
+	handle_start = ktime_get();
 	/*
 	 * If #PF is owner write fault, then issue invalidate by itself.
 	 * Or this node will be owner after #PF, it still issue invalidate by
 	 * receiving copyset from old owner.
 	 */
 	if (write) {
+		write_req_counter++;
 		struct dsm_request req = {
 			.req_type = DSM_REQ_WRITE,
 			.requester = kvm->arch.dsm_id,
@@ -703,20 +877,27 @@ printk("ivy_page_fault 682");
 		};
 		if (dsm_is_owner(slot, vfn)) {
 			BUG_ON(dsm_get_prob_owner(slot, vfn) != kvm->arch.dsm_id);
-
+			
+			dsmpf_debug("w_inv %llu %llu %d\n",write_req_counter,gfn,kvm->arch.dsm_id);
 			ret = kvm_dsm_invalidate(kvm, gfn, is_smm, slot, vfn, NULL, kvm->arch.dsm_id);
-			if (ret < 0)
+			if (ret < 0){
+				dsm_debug_v("kvm invalidate error");
 				goto out_error;
+			}
 			resp.version = dsm_get_version(slot, vfn);
 			resp_len = PAGE_SIZE;
 
 			dsm_incr_version(slot, vfn);
 		}
 		else {
-			owner = dsm_get_prob_owner(slot, vfn);
-			/* Owner of all pages is 0 on init. */
-			if (unlikely(dsm_is_initial(slot, vfn) && kvm->arch.dsm_id == 0)) {
+			owner = dsm_route_owner(slot, vfn, gfn);
+			/* Untouched page homed here (node 0 unless gvm_dsm_home). */
+			if (unlikely(dsm_initial_mine(kvm, slot, vfn, gfn))) {
+				dsmpf_debug("w_init %llu %llu %d\n",write_req_counter,gfn,kvm->arch.dsm_id);
 				dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
+				dsm_debug_v("kvm[%d](init 773) init owner of gfn[%llu,%d] "
+						"to kvm[%d]\n", kvm->arch.dsm_id, gfn,
+						is_smm, kvm->arch.dsm_id);
 				dsm_change_state(slot, vfn, DSM_OWNER | DSM_MODIFIED);
 				dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
 				ret = ACC_ALL;
@@ -727,14 +908,28 @@ printk("ivy_page_fault 682");
 			 * or not. If not, forward the request to next probOwner until find
 			 * the true owner.
 			 */
+			dsmpf_debug("w_fet %llu %llu %d\n",write_req_counter,gfn,kvm->arch.dsm_id);
+			ktime_t fetch_start,fetch_end;
+			s64 fetch_time;
+			fetch_start = ktime_get();
 			ret = resp_len = kvm_dsm_fetch(kvm, owner, false, &req, page,
 					&resp);
-			if (ret < 0)
+			if (ret >= 0)
+				ret = resp_len = dsm_expand_zero(page, ret);
+			fetch_end = ktime_get();
+			fetch_time = ktime_to_ns(ktime_sub(fetch_end, fetch_start));
+			total_time+=fetch_time;
+			dsmpf_debug("w_fet %llu cost %lld \n",write_req_counter,fetch_time);
+			if (ret < 0){
+				dsm_debug_v("kvm fetch error");
 				goto out_error;
+			}
 			ret = kvm_dsm_invalidate(kvm, gfn, is_smm, slot, vfn,
 					&resp.inv_copyset, owner);
-			if (ret < 0)
+			if (ret < 0) {
+				dsm_debug_v("kvm invalidate error");
 				goto out_error;
+			}
 
 			dsm_set_version(slot, vfn, resp.version + 1);
 		}
@@ -749,14 +944,19 @@ printk("ivy_page_fault 682");
 		if (!dsm_is_owner(slot, vfn) && resp_len > 0) {
 			ret = __kvm_write_guest_page(kvm, memslot, gfn, page, 0, PAGE_SIZE);
 			if (ret < 0) {
+				dsm_debug_v("kvm write guest page error");
 				goto out_error;
 			}
 		}
-
+// printk("ivy_page_fault 790 test hvaslot, %llx",gfn_to_hvaslot(kvm, memslot, gfn)->base_vfn);
 		dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
+		dsm_debug_v("kvm[%d](page_fault_handle 818) changed owner of gfn[%llu,%d] "
+						"to kvm[%d]\n", kvm->arch.dsm_id, gfn,
+						is_smm, kvm->arch.dsm_id);
 		dsm_change_state(slot, vfn, DSM_OWNER | DSM_MODIFIED);
 		ret = ACC_ALL;
 	} else {
+		read_req_counter++;
 		struct dsm_request req = {
 			.req_type = DSM_REQ_READ,
 			.requester = kvm->arch.dsm_id,
@@ -765,37 +965,54 @@ printk("ivy_page_fault 682");
 			.is_smm = is_smm,
 			.version = dsm_get_version(slot, vfn),
 		};
-		owner = dsm_get_prob_owner(slot, vfn);
+		owner = dsm_route_owner(slot, vfn, gfn);
 		/*
 		 * If I'm the owner, then I would have already been in Shared or
 		 * Modified state.
 		 */
 		BUG_ON(dsm_is_owner(slot, vfn));
-
-		/* Owner of all pages is 0 on init. */
-		if (unlikely(dsm_is_initial(slot, vfn) && kvm->arch.dsm_id == 0)) {
+		/* Untouched page homed here (node 0 unless gvm_dsm_home). */
+		if (unlikely(dsm_initial_mine(kvm, slot, vfn, gfn))) {
+			dsmpf_debug("r_inv %llu %llu %d\n",read_req_counter,gfn,kvm->arch.dsm_id);
 			dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
+			dsm_debug_v("kvm[%d](init 841) init owner of gfn[%llu,%d] "
+						"to kvm[%d]\n", kvm->arch.dsm_id, gfn,
+						is_smm, kvm->arch.dsm_id);
 			dsm_change_state(slot, vfn, DSM_OWNER | DSM_SHARED);
 			dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
 			ret = ACC_EXEC_MASK | ACC_USER_MASK;
 			goto out;
 		}
 		/* Ask the probOwner */
+		dsmpf_debug("r_fet %llu %llu %d\n",read_req_counter,gfn,kvm->arch.dsm_id);
+		ktime_t fetch_start,fetch_end;
+		s64 fetch_time;
+		fetch_start = ktime_get();
 		ret = resp_len = kvm_dsm_fetch(kvm, owner, false, &req, page, &resp);
-		if (ret < 0)
+		if (ret >= 0)
+			ret = resp_len = dsm_expand_zero(page, ret);
+		fetch_end = ktime_get();
+		fetch_time = ktime_to_ns(ktime_sub(fetch_end, fetch_start));
+		total_time+=fetch_time;
+		dsmpf_debug("r_fet %llu cost %lld \n",read_req_counter,fetch_time);
+		if (ret < 0){
+			dsm_debug_v("kvm fetch error");
 			goto out_error;
-
+		}
 		dsm_set_version(slot, vfn, resp.version);
 		memcpy(dsm_get_copyset(slot, vfn), &resp.inv_copyset, sizeof(copyset_t));
 		dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
 
 		dsm_decode_diff(page, resp_len, memslot, gfn);
-
 		ret = __kvm_write_guest_page(kvm,memslot, gfn, page, 0, PAGE_SIZE);
-		if (ret < 0)
+		if (ret < 0){
+			dsm_debug_v("kvm write guest page error");
 			goto out_error;
-
+		}
 		dsm_set_prob_owner(slot, vfn, kvm->arch.dsm_id);
+		dsm_debug_v("kvm[%d](after __kvm_write_guest_page) change owner of gfn[%llu,%d] "
+						"to kvm[%d]\n", kvm->arch.dsm_id, gfn,
+						is_smm, kvm->arch.dsm_id);
 		/*
 		 * The node becomes owner after read fault because of data locality,
 		 * i.e. a write fault may occur soon. It's not designed to avoid annoying
@@ -806,8 +1023,15 @@ printk("ivy_page_fault 682");
 	}
 
 out:
+	handle_end = ktime_get();
+	handle_time = ktime_to_ns(ktime_sub(handle_end,handle_start));
+	
+
+	dsmpf_debug("handle cost: %lld \n",handle_time);
+	dsmpf_debug("avg cost: %lld \n",total_time/dsm_page_fault_counter);
 	kvm_dsm_pf_trace(kvm, slot, vfn, write, resp_len);
 	kfree(page);
+	
 	return ret;
 
 out_error:
