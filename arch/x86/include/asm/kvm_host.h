@@ -1048,7 +1048,6 @@ struct kvm_lpage_info {
 
 
 #define IVY_KVM_DSM
-// #define TARDIS_KVM_DSM
 
 #ifdef KVM_DSM_DEBUG
 extern bool kvm_dsm_dbg_verbose;
@@ -1072,7 +1071,6 @@ typedef uint32_t version_t;
 typedef uint32_t timestamp_t;
 
 #define KVM_DSM_W_SHARED
-// #define KVM_DSM_DIFF
 #define KVM_DSM_PF_PROFILE
 
 #define DSM_MAX_INSTANCES 16
@@ -1087,11 +1085,6 @@ typedef struct tx_add {
 	uint16_t inv_copyset;
 	/* Pages with different versions MAY have different data. */
 	uint16_t version;
-#elif defined(TARDIS_KVM_DSM)
-	uint32_t wts;
-	uint32_t rts;
-	uint8_t owner;
-	bool aborted;
 #endif
 	/*
 	 * (Hopefully) unique transcation id, which is used to eliminate the
@@ -1118,20 +1111,9 @@ struct kvm_dsm_info {
 	u32 write_pf;
 #endif
 
-#ifdef KVM_DSM_DIFF
-	struct {
-		char *twin;
-		version_t version;
-		/* This copyset holds the nodes where data is the same as twin. */
-		DECLARE_BITMAP(copyset, DSM_MAX_INSTANCES);
-	} diff;
-#endif
 
 #ifdef IVY_KVM_DSM
 	version_t version;
-#elif defined(TARDIS_KVM_DSM)
-	/* TODO: initalize atomic variable rather than setting it to zero simply */
-	atomic64_t state;
 #endif
 };
 
@@ -1514,15 +1496,6 @@ struct kvm_arch {
 	u32 cluster_iplist_len;
 	char **cluster_iplist;
 
-#ifdef TARDIS_KVM_DSM
-	struct timer_list expiration_timer;
-	struct task_struct *expiration_timer_thread;
-	struct completion expiration_alarm_clock;
-	struct srcu_struct expiration_list_srcu;
-	spinlock_t expiration_list_writer_lock;
-	struct list_head expiration_list;
-	atomic_t pts;
-#endif /* TARDIS_KVM_DSM */
 
 #endif /* CONFIG_KVM_DSM */
 

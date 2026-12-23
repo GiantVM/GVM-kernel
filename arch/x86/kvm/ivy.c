@@ -938,8 +938,6 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		dsm_add_to_copyset(slot, vfn, kvm->arch.dsm_id);
 
 		dsm_decode_diff(page, resp_len, memslot, gfn);
-		dsm_set_twin_conditionally(slot, vfn, page, memslot, gfn,
-				dsm_is_owner(slot, vfn), resp.version);
 
 		if (!dsm_is_owner(slot, vfn) && resp_len > 0) {
 			ret = __kvm_write_guest_page(kvm, memslot, gfn, page, 0, PAGE_SIZE);

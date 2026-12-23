@@ -18,7 +18,6 @@
 #include "mmu.h"
 #include "dsm.h" /* KVM_DSM_DEBUG */
 #include "dsm-util.h"
-#include "xbzrle.h"
 
 #include <linux/kthread.h>
 #include <linux/mmu_context.h>
@@ -232,9 +231,6 @@ int dsm_encode_diff(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 		uint16_t version)
 {
 	int length = PAGE_SIZE;
-#ifdef KVM_DSM_DIFF
-	char *twin = dsm_get_twin(slot, vfn);
-#endif
 
 #ifdef KVM_DSM_W_SHARED
 	/*
@@ -250,86 +246,13 @@ int dsm_encode_diff(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 	}
 #endif
 
-#ifdef KVM_DSM_DIFF
-	/* The requester's page is the same as our twin. We can diff them. */
-	if (twin && version == dsm_get_twin_version(slot, vfn)) {
-		char *diff = kmalloc(PAGE_SIZE, GFP_KERNEL);
-		if (!diff)
-			return length;
-		length = xbzrle_encode_buffer(twin, page, PAGE_SIZE, diff, PAGE_SIZE);
-		if (length >= PAGE_SIZE || length < 0) {
-			kfree(diff);
-			length = PAGE_SIZE;
-			return length;
-		}
-		memcpy(page, diff, length);
-		kfree(diff);
-	}
-#endif
 	return length;
 }
 
 void dsm_decode_diff(char *page, int resp_len,
 		struct kvm_memory_slot *memslot, gfn_t gfn)
 {
-#ifdef KVM_DSM_DIFF
-	char *buffer = NULL;
-	int length = 0;
-
-	if (resp_len == PAGE_SIZE)
-		return;
-
-	buffer = kmalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!buffer) {
-		/* A fetal bug that crash the system. */
-		BUG();
-	}
-	__kvm_read_guest_page(memslot, gfn, buffer, 0, PAGE_SIZE);
-	length = xbzrle_decode_buffer(page, resp_len, buffer, PAGE_SIZE);
-	BUG_ON(length < 0);
-	memcpy(page, buffer, PAGE_SIZE);
-	kfree(buffer);
-#else
 	BUG_ON(resp_len != 0 && resp_len != PAGE_SIZE);
-#endif
-}
-
-void dsm_set_twin_conditionally(struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn, char *page, struct kvm_memory_slot *memslot, gfn_t gfn,
-		bool is_owner, version_t version)
-{
-#ifdef KVM_DSM_DIFF
-	bool enable_diff = true;
-	char *twin = dsm_get_twin(slot, vfn);
-#ifdef KVM_DSM_PF_PROFILE
-	unsigned long index = vfn - slot->base_vfn;
-	if (READ_ONCE(slot->vfn_dsm_state[index].read_pf)
-			+ READ_ONCE(slot->vfn_dsm_state[index].write_pf) <= 20) {
-		enable_diff = false;
-	}
-#endif
-	if (enable_diff) {
-		/* Page not set if i'm owner. */
-		if (is_owner) {
-			__kvm_read_guest_page(memslot, gfn, page, 0, PAGE_SIZE);
-		}
-		if (!twin) {
-			twin = kmalloc(PAGE_SIZE, GFP_KERNEL);
-			dsm_set_twin(slot, vfn, twin);
-		}
-		if (!twin) {
-			/* It's okay since it's equal to not use diff. */
-			printk(KERN_WARNING "%s: twin allocate failed\n", __func__);
-			return;
-		}
-		memcpy(twin, page, PAGE_SIZE);
-		/*
-		 * If any other nodes hold the same content, their versions can be
-		 * identified by camparision between twin_version and request version.
-		 */
-		dsm_set_twin_version(slot, vfn, version);
-	}
-#endif
 }
 
 int kvm_dsm_connect(struct kvm *kvm, int dest_id, kconnection_t **conn_sock)

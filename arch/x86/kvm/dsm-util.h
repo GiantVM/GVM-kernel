@@ -275,42 +275,11 @@ static inline bool dsm_is_owner(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 }
 
 #endif
-static inline void dsm_set_twin(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-		char *twin)
-{
-#ifdef KVM_DSM_DIFF
-	slot->vfn_dsm_state[vfn - slot->base_vfn].diff.twin = twin;
-#else
-	BUG();
-#endif
-}
-
-static inline char *dsm_get_twin(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
-{
-#ifdef KVM_DSM_DIFF
-	return slot->vfn_dsm_state[vfn - slot->base_vfn].diff.twin;
-#else
-	BUG();
-#endif
-}
-
 static inline version_t dsm_get_version(struct kvm_dsm_memory_slot *slot,
 		hfn_t vfn)
 {
 #ifdef IVY_KVM_DSM
 	return slot->vfn_dsm_state[vfn - slot->base_vfn].version;
-#elif defined(TARDIS_KVM_DSM)
-	BUG();
-#endif
-}
-
-static inline version_t dsm_get_twin_version(struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn)
-{
-#ifdef KVM_DSM_DIFF
-	return slot->vfn_dsm_state[vfn - slot->base_vfn].diff.version;
-#else
-	BUG();
 #endif
 }
 
@@ -319,18 +288,6 @@ static inline void dsm_incr_version(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 	/* dsm_lock should be held. */
 #ifdef IVY_KVM_DSM
 	slot->vfn_dsm_state[vfn - slot->base_vfn].version++;
-#elif defined(TARDIS_KVM_DSM)
-	BUG();
-#endif
-}
-
-static inline void dsm_incr_twin_version(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
-{
-#ifdef KVM_DSM_DIFF
-	/* dsm_lock should be held. */
-	slot->vfn_dsm_state[vfn - slot->base_vfn].diff.version++;
-#else
-	BUG();
 #endif
 }
 
@@ -340,19 +297,6 @@ static inline void dsm_set_version(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 #ifdef IVY_KVM_DSM
 	/* dsm_lock should be held. */
 	slot->vfn_dsm_state[vfn - slot->base_vfn].version = version;
-#elif defined(TARDIS_KVM_DSM)
-	BUG();
-#endif
-}
-
-static inline void dsm_set_twin_version(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-		version_t version)
-{
-#ifdef KVM_DSM_DIFF
-	/* dsm_lock should be held. */
-	slot->vfn_dsm_state[vfn - slot->base_vfn].diff.version = version;
-#else
-	BUG();
 #endif
 }
 
@@ -361,9 +305,6 @@ int dsm_encode_diff(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 		uint16_t version);
 void dsm_decode_diff(char *page, int resp_len,
 		struct kvm_memory_slot *memslot, gfn_t gfn);
-void dsm_set_twin_conditionally(struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn, char *page, struct kvm_memory_slot *memslot, gfn_t gfn,
-		bool is_owner, version_t version);
 int kvm_dsm_connect(struct kvm *kvm, int dest_id, kconnection_t **conn_sock);
 int kvm_read_guest_page_nonlocal(struct kvm *kvm,
 		struct kvm_memory_slot *slot, gfn_t gfn,

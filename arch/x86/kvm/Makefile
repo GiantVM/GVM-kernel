@@ -21,7 +21,7 @@ endif
 kvm-$(CONFIG_X86_64) += mmu/tdp_iter.o mmu/tdp_mmu.o
 kvm-$(CONFIG_KVM_XEN)	+= xen.o
 kvm-$(CONFIG_KVM_SMM)	+= smm.o
-kvm-$(CONFIG_KVM_DSM)	+= xbzrle.o dsm.o dsm-util.o dsm-network.o ivy.o gvm-time.o gvm-trace.o
+kvm-$(CONFIG_KVM_DSM)	+= dsm.o dsm-util.o dsm-network.o ivy.o gvm-time.o gvm-trace.o
 kvm-$(CONFIG_KVM_DSM_TCP) += ktcp.o
 kvm-$(CONFIG_KVM_DSM_RDMA) += krdma.o gvm-time-rdma.o
 

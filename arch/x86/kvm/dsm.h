@@ -7,8 +7,6 @@
 
 #ifdef IVY_KVM_DSM
 #include "ivy.h"
-#elif defined(TARDIS_KVM_DSM)
-#include "tardis.h"
 #else
 #error "At least one DSM protocol should be appointed."
 #endif

@@ -223,8 +223,6 @@ int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 					new_hvaslot->base_vfn)].copyset,
 					hvaslot->vfn_dsm_state[i + (gfn - gfn_iter)].copyset,
 					sizeof(copyset_t));
-#elif defined(TARDIS_KVM_DSM)
-			/* TODO */
 #endif
 		}
 		kvm_dsm_rmap_remove(kvm,hvaslot, true, (gfn << 1) | GFN_PRESENT_MASK |
@@ -511,8 +509,6 @@ static int kvm_dsm_handle_req(void *data)
 {
 #ifdef IVY_KVM_DSM
 	return ivy_kvm_dsm_handle_req(data);
-#elif defined(TARDIS_KVM_DSM)
-	return tardis_kvm_dsm_handle_req(data);
 #endif
 }
 
@@ -689,12 +685,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	}
 
 	mutex_init(&kvm->arch.conn_init_lock);
-#ifdef TARDIS_KVM_DSM
-	ret = tardis_kvm_dsm_init(kvm);
-	if (ret < 0) {
-		goto out_free_cluster_iplist;
-	}
-#endif
 
 	pr_info("kvm-dsm: node %u method=%s\n", params->dsm_id,
 		kvm->arch.dsm_transport == KVM_DSM_TRANSPORT_TCP ? "tcp" : "rdma");
@@ -733,12 +723,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	return 0;
 
 out:
-#ifdef TARDIS_KVM_DSM
-	send_sig(SIGKILL, kvm->arch.expiration_timer_thread, 1);
-	kthread_stop(kvm->arch.expiration_timer_thread);
-	kvm->arch.expiration_timer_thread = NULL;
-	cleanup_srcu_struct(&kvm->arch.expiration_list_srcu);
-#endif
 	kfree(kvm->arch.dsm_conn_socks);
 	kvm->arch.dsm_conn_socks = NULL;
 	kvm->arch.dsm_thread = NULL;
@@ -780,23 +764,12 @@ void kvm_dsm_free(struct kvm *kvm)
 		printk(KERN_INFO "kvm-dsm: node-%d stopping dsm server\n", kvm->arch.dsm_id);
 		kvm->arch.dsm_stopped = true;
 		smp_mb();
-#ifdef TARDIS_KVM_DSM
-		send_sig(SIGKILL, kvm->arch.expiration_timer_thread, 1);
-		ret = kthread_stop(kvm->arch.expiration_timer_thread);
-		if (ret < 0) {
-			printk(KERN_ERR "%s: node-%d dsm expiration timer exited with %d\n",
-					__func__, kvm->arch.dsm_id, ret);
-		}
-#endif
 		send_sig(SIGKILL, kvm->arch.dsm_thread, 1);
 		ret = kthread_stop(kvm->arch.dsm_thread);
 		if (ret < 0) {
 			printk(KERN_ERR "%s: node-%d dsm root server exited with %d\n",
 					__func__, kvm->arch.dsm_id, ret);
 		}
-#ifdef TARDIS_KVM_DSM
-		cleanup_srcu_struct(&kvm->arch.expiration_list_srcu);
-#endif
 	}
 
 	/* Free the time state after the DSM root has stopped; retain cluster
@@ -814,12 +787,6 @@ void kvm_dsm_free(struct kvm *kvm)
 		return;
 
 	for (i = 0; i < KVM_MEM_SLOTS_NUM; i++) {
-#ifdef KVM_DSM_DIFF
-		unsigned long j;
-		for (j = 0; j < slots->memslots[i].npages; j++) {
-			kfree(slots->memslots[i].vfn_dsm_state[j].diff.twin);
-		}
-#endif
 		kvfree(slots->memslots[i].vfn_dsm_state);
 		kvm_dsm_free_rmap(kvm,&slots->memslots[i]);
 		kvfree(slots->memslots[i].rmap);
@@ -848,8 +815,6 @@ static int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 	ret = ivy_kvm_dsm_page_fault(kvm, memslot, gfn, is_smm, write);
 	// printk("ivy_page_fault_handle: gfn %llx , dsm_access %d,dsm_memslot_base_vfn %llx,memslot_base_gfn %llx\n"
 		// ,gfn,ret,slot->base_vfn,memslot->base_gfn);
-#elif defined(TARDIS_KVM_DSM)
-	ret = tardis_kvm_dsm_page_fault(kvm, memslot, gfn, is_smm, write);
 #endif
 
 #ifdef KVM_DSM_PF_PROFILE
