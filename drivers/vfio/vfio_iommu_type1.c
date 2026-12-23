@@ -55,6 +55,16 @@ module_param_named(disable_hugepages,
 MODULE_PARM_DESC(disable_hugepages,
 		 "Disable VFIO IOMMU support for IOMMU hugepages.");
 
+static bool batch_dma_unmaps;
+module_param_named(batch_dma_unmaps, batch_dma_unmaps, bool, 0644);
+MODULE_PARM_DESC(batch_dma_unmaps,
+		 "Batch contiguous single-page DMA unmaps within one ioctl (default off).");
+
+static bool inline_single_page_maps;
+module_param_named(inline_single_page_maps, inline_single_page_maps, bool, 0644);
+MODULE_PARM_DESC(inline_single_page_maps,
+		 "Use inline PFN batch storage for single-page DMA maps (default off).");
+
 static unsigned int dma_entry_limit __read_mostly = U16_MAX;
 module_param_named(dma_entry_limit, dma_entry_limit, uint, 0644);
 MODULE_PARM_DESC(dma_entry_limit,
@@ -490,6 +500,23 @@ static void vfio_batch_init(struct vfio_batch *batch)
 fallback:
 	batch->pages = &batch->fallback_page;
 	batch->capacity = 1;
+}
+
+/*
+ * A one-page mapping can request only one page pointer. Use the existing
+ * single-pointer fallback storage without allocating a full pointer page.
+ * Keep the normal batch setup for larger mappings and domain replay.
+ */
+static void vfio_batch_init_map(struct vfio_batch *batch, size_t map_size)
+{
+	if (READ_ONCE(inline_single_page_maps) && map_size == PAGE_SIZE) {
+		batch->size = 0;
+		batch->offset = 0;
+		batch->pages = &batch->fallback_page;
+		batch->capacity = 1;
+		return;
+	}
+	vfio_batch_init(batch);
 }
 
 static void vfio_batch_unpin(struct vfio_batch *batch, struct vfio_dma *dma)
@@ -1118,10 +1145,8 @@ static long vfio_unmap_unpin(struct vfio_iommu *iommu, struct vfio_dma *dma,
 	return unlocked;
 }
 
-static void vfio_remove_dma(struct vfio_iommu *iommu, struct vfio_dma *dma)
+static void vfio_destroy_dma(struct vfio_iommu *iommu, struct vfio_dma *dma)
 {
-	WARN_ON(!RB_EMPTY_ROOT(&dma->pfn_list));
-	vfio_unmap_unpin(iommu, dma, true);
 	vfio_unlink_dma(iommu, dma);
 	put_task_struct(dma->task);
 	mmdrop(dma->mm);
@@ -1130,6 +1155,93 @@ static void vfio_remove_dma(struct vfio_iommu *iommu, struct vfio_dma *dma)
 		iommu->vaddr_invalid_count--;
 	kfree(dma);
 	iommu->dma_avail++;
+}
+
+static void vfio_remove_dma(struct vfio_iommu *iommu, struct vfio_dma *dma)
+{
+	WARN_ON(!RB_EMPTY_ROOT(&dma->pfn_list));
+	vfio_unmap_unpin(iommu, dma, true);
+	vfio_destroy_dma(iommu, dma);
+}
+
+/*
+ * Called with iommu->lock held, only for ordinary type1v2 UNMAP requests.
+ * Preflight a bounded contiguous run. Keep every DMA/task/mm/page reference
+ * until the shared gather is synchronized; do not reuse or unpin pages early.
+ * Other domains, external pins, dirty tracking and non-native maps retain the
+ * original path. A failed unmap leaves that object for the original handler,
+ * after synchronizing and retiring any preceding successful objects.
+ */
+static unsigned int vfio_remove_dma_batch(struct vfio_iommu *iommu,
+					 struct rb_node **node, dma_addr_t end)
+{
+	struct vfio_dma *dmas[16];
+	phys_addr_t phys[16];
+	struct vfio_domain *domain;
+	struct iommu_iotlb_gather gather;
+	struct rb_node *n = *node;
+	dma_addr_t next_iova;
+	unsigned int count = 0, done = 0;
+
+	if (!READ_ONCE(batch_dma_unmaps) || !iommu->v2 ||
+	    iommu->dirty_page_tracking ||
+	    !list_empty(&iommu->emulated_iommu_groups) ||
+	    !list_is_singular(&iommu->domain_list) ||
+	    !(iommu->pgsize_bitmap & PAGE_SIZE) ||
+	    (iommu->pgsize_bitmap & (PAGE_SIZE - 1)))
+		return 0;
+
+	domain = list_first_entry(&iommu->domain_list,
+				  struct vfio_domain, next);
+	next_iova = rb_entry(n, struct vfio_dma, node)->iova;
+	while (n && count < ARRAY_SIZE(dmas)) {
+		struct vfio_dma *dma = rb_entry(n, struct vfio_dma, node);
+		phys_addr_t address;
+
+		if (dma->iova != next_iova || dma->iova >= end ||
+		    end - dma->iova < PAGE_SIZE || dma->size != PAGE_SIZE ||
+		    (dma->iova & (PAGE_SIZE - 1)) || !dma->iommu_mapped ||
+		    dma->vaddr_invalid || !RB_EMPTY_ROOT(&dma->pfn_list))
+			break;
+		address = iommu_iova_to_phys(domain->domain, dma->iova);
+		if (!address || (address & (PAGE_SIZE - 1)))
+			break;
+		dmas[count] = dma;
+		phys[count++] = address;
+		next_iova += PAGE_SIZE;
+		n = rb_next(n);
+	}
+	if (count < 2)
+		return 0;
+
+	iommu_iotlb_gather_init(&gather);
+	for (done = 0; done < count; done++) {
+		size_t unmapped;
+
+		unmapped = iommu_unmap_fast(domain->domain, dmas[done]->iova,
+					   PAGE_SIZE, &gather);
+		if (!unmapped)
+			break;
+		/* Minimum page size is PAGE_SIZE; the API bounds the request. */
+		WARN_ON_ONCE(unmapped != PAGE_SIZE);
+	}
+	/* Finish the gather even when the first unmap failed. */
+	iommu_iotlb_sync(domain->domain, &gather);
+	if (!done)
+		return 0;
+	*node = done == count ? n : &dmas[done]->node;
+	for (unsigned int i = 0; i < done; i++) {
+		struct vfio_dma *dma = dmas[i];
+		long unlocked;
+
+		dma->iommu_mapped = false;
+		unlocked = vfio_unpin_pages_remote(dma, dma->iova,
+						 phys[i] >> PAGE_SHIFT, 1, false);
+		vfio_lock_acct(dma, -unlocked, true);
+		vfio_destroy_dma(iommu, dma);
+	}
+	cond_resched();
+	return done;
 }
 
 static void vfio_update_pgsize_bitmap(struct vfio_iommu *iommu)
@@ -1413,6 +1525,15 @@ again:
 				break;
 		}
 
+		if (!unmap->flags) {
+			unsigned int pages = vfio_remove_dma_batch(iommu, &n,
+								 iova + size);
+
+			if (pages) {
+				unmapped += (size_t)pages * PAGE_SIZE;
+				continue;
+			}
+		}
 		unmapped += dma->size;
 		n = rb_next(n);
 		vfio_remove_dma(iommu, dma);
@@ -1465,7 +1586,7 @@ static int vfio_pin_map_dma(struct vfio_iommu *iommu, struct vfio_dma *dma,
 	unsigned long pfn, limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
 	int ret = 0;
 
-	vfio_batch_init(&batch);
+	vfio_batch_init_map(&batch, map_size);
 
 	while (size) {
 		/* Pin a contiguous chunk of memory */
