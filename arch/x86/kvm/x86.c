@@ -20,7 +20,7 @@
 #include <linux/kvm_host.h>
 #include "irq.h"
 #include "ioapic.h"
-#include "gvm-time.h"
+#include "gvm-shm.h"
 #include "mmu.h"
 #include "i8254.h"
 #include "tss.h"
@@ -6972,24 +6972,6 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	} u;
 
 	switch (ioctl) {
-    case KVM_GVM_TIME_DATA_UPDATE: {
-        struct kvm_gvm_time_data p;
-        if (copy_from_user(&p, argp, sizeof(p)))
-            return -EFAULT;
-        r = kvm_gvm_time_ensure(kvm);
-        if (!r)
-            r = kvm_gvm_time_data_update(kvm, &p);
-        break;
-    }
-    case KVM_GVM_PVTIME_UPDATE: {
-        struct kvm_gvm_pvtime p;
-        if (copy_from_user(&p, argp, sizeof(p)))
-            return -EFAULT;
-        r = kvm_gvm_time_ensure(kvm);
-        if (!r)
-            r = kvm_gvm_pvtime_update(kvm, &p);
-        break;
-    }
 	case KVM_SET_TSS_ADDR:
 		r = kvm_vm_ioctl_set_tss_addr(kvm, arg);
 		break;
@@ -10143,12 +10125,6 @@ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
 	ret = -KVM_ENOSYS;
 
 	switch (nr) {
-	case KVM_HC_GVM_COARSE_TIME:
-		ret = op_64_bit ? kvm_gvm_coarse_hypercall(vcpu, a0, a1, a2) : -KVM_EINVAL;
-		break;
-	case KVM_HC_GVM_JIFFIES:
-		ret = op_64_bit ? kvm_gvm_time_hypercall(vcpu, a0, a1) : -KVM_EINVAL;
-		break;
 	case KVM_HC_VAPIC_POLL_IRQ:
 		ret = 0;
 		break;
@@ -11009,7 +10985,6 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 
 	preempt_disable();
 
-	kvm_gvm_pvtime_vcpu(vcpu);
 	static_call(kvm_x86_prepare_switch_to_guest)(vcpu);
 
 	/*

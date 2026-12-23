@@ -29,7 +29,6 @@
 #include "cpuid.h"
 #include "spte.h"
 #include "../dsm.h"
-#include "../gvm-time.h"
 
 #include <linux/kvm_host.h>
 #include <linux/types.h>
@@ -3051,10 +3050,6 @@ static int direct_pte_prefetch_many(struct kvm_vcpu *vcpu,
 		return -1;
 
 	for (i = 0; i < ret; i++, gfn++, start++) {
-		if (kvm_gvm_coarse_page(vcpu->kvm, gfn)) {
-			put_page(pages[i]);
-			continue;
-		}
 		mmu_set_spte(vcpu, slot, start, access, gfn,
 			     page_to_pfn(pages[i]), NULL);
 		put_page(pages[i]);
@@ -3244,8 +3239,6 @@ void kvm_mmu_hugepage_adjust(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 	struct kvm_memory_slot *slot = fault->slot;
 	kvm_pfn_t mask;
 
-	fault->max_level = min_t(int, fault->max_level,
-				kvm_gvm_coarse_page_level(vcpu->kvm, fault->gfn));
 	/* DSM keeps 4KiB pages coherent: never map a DSM page larger. */
 	if (vcpu->kvm->arch.dsm_enabled)
 		fault->max_level = PG_LEVEL_4K;
@@ -4407,15 +4400,6 @@ static int kvm_faultin_pfn(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,
 	fault->mmu_seq = vcpu->kvm->mmu_invalidate_seq;
 	smp_rmb();
 
-	if (kvm_gvm_coarse_page(vcpu->kvm, fault->gfn)) {
-		if (!kvm_is_visible_memslot(fault->slot) ||
-		    is_guest_mode(vcpu) || fault->write)
-			return -EPERM;
-		fault->pfn = kvm_gvm_coarse_page_pfn(vcpu->kvm, fault->gfn);
-		fault->map_writable = false;
-		fault->hva = gfn_to_hva_memslot(fault->slot, fault->gfn);
-		return RET_PF_CONTINUE;
-	}
 	ret = __kvm_faultin_pfn(vcpu, fault);
 	if (ret != RET_PF_CONTINUE)
 		return ret;
@@ -4524,9 +4508,7 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 
 	r = RET_PF_RETRY;
 	// int write = fault->error_code & PFERR_WRITE_MASK;
-	dsm_access = kvm_gvm_coarse_page(vcpu->kvm, fault->gfn) ?
-		(ACC_ALL & ~ACC_WRITE_MASK) :
-		kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, fault->write);
+	dsm_access = kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, fault->write);
 	// printk("gvmdebug vcpu %d page fault at gpa_addr 0x%llx, gfn 0x%llx, dsm_access %d\n",vcpu->vcpu_id, fault->addr, fault->gfn, dsm_access);
 	if (dsm_access < 0) {
 		kvm_release_pfn_clean(fault->pfn);
@@ -4548,20 +4530,13 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 
 	r = direct_map(vcpu, fault,dsm_access);
 	write_unlock(&vcpu->kvm->mmu_lock);
-	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
-		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
-	/*
-	 * As upstream: the pfn reference taken by kvm_faultin_pfn() is dropped
-	 * once the spte is installed (mmu notifiers track the mapping). Dropping
-	 * it only for coarse pages leaked one reference per DSM page fault, so
-	 * every faulted guest page stayed allocated after the VM exited.
-	 */
+	kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
+	/* Drop the reference taken by kvm_faultin_pfn(). */
 	kvm_release_pfn_clean(fault->pfn);
 	return r;
 out_unlock:
 	write_unlock(&vcpu->kvm->mmu_lock);
-	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
-		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
+	kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
 	kvm_release_pfn_clean(fault->pfn);
 	return r;
 }
@@ -4631,9 +4606,7 @@ static int kvm_tdp_mmu_page_fault(struct kvm_vcpu *vcpu,
 
 	r = RET_PF_RETRY;
 	int write = fault->error_code & PFERR_WRITE_MASK;
-	dsm_access = kvm_gvm_coarse_page(vcpu->kvm, fault->gfn) ?
-		(ACC_ALL & ~ACC_WRITE_MASK) :
-		kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, write);
+	dsm_access = kvm_dsm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, write);
 	if (dsm_access < 0) {
 		kvm_release_pfn_clean(fault->pfn);
 		return dsm_access == -EAGAIN ? RET_PF_RETRY : dsm_access;
@@ -4645,8 +4618,7 @@ static int kvm_tdp_mmu_page_fault(struct kvm_vcpu *vcpu,
 
 out_unlock:
 	write_unlock(&vcpu->kvm->mmu_lock);
-	if (!kvm_gvm_coarse_page(vcpu->kvm, fault->gfn))
-		kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
+	kvm_dsm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
 	kvm_release_pfn_clean(fault->pfn);
 	return r;
 }

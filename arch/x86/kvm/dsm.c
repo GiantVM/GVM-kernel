@@ -18,7 +18,7 @@
 #include "dsm.h"
 #include "mmu.h"
 #include "ioapic.h"
-#include "gvm-time.h"
+#include "gvm-shm.h"
 
 #include <linux/kthread.h>
 #include <linux/moduleparam.h>
@@ -651,7 +651,7 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	if (params->dsm_id >= DSM_MAX_INSTANCES)
 		return -EINVAL;
 
-	if (READ_ONCE(kvm->arch.gvm_shm_enabled))
+	if (READ_ONCE(kvm->arch.gvm_shm))
 		return -EBUSY;
 	if (kvm->arch.dsm_enabled)
 		return ret;
@@ -720,8 +720,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	WRITE_ONCE(kvm->arch.dsm_enabled, true);
 	mutex_unlock(&kvm->lock);
 	kvm->arch.dsm_id = params->dsm_id;
-	/* Do not expose a DSM server until the requested time service is ready.
-	 * A stopped, never-woken kthread cannot access the error-path storage. */
 	thread = kthread_create(kvm_dsm_threadfn, (void *)kvm, "kvm-dsm/%d",
 			kvm->arch.dsm_id);
 // printk("kvm_dsm_init 628, %d\n",ret);
@@ -729,14 +727,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 
 		printk(KERN_ERR "kvm-dsm: failed to start kernel thread for dsm server\n");
 		ret = PTR_ERR(thread);
-		goto out;
-	}
-	/* TCP and RDMA time transports share this optional build feature. */
-	ret = kvm_gvm_time_start(kvm);
-	if (ret) {
-		pr_err("kvm-gvm-time: required transport unavailable (%d), refusing DSM startup\n",
-		       ret);
-		kthread_stop(thread);
 		goto out;
 	}
 	kvm->arch.dsm_thread = thread;
@@ -781,9 +771,7 @@ void kvm_dsm_free(struct kvm *kvm)
 		}
 	}
 
-	/* Free the time state after the DSM root has stopped; retain cluster
-	 * metadata until all time transport listeners have also stopped. */
-	kvm_gvm_time_free(kvm);
+	kvm_gvm_shm_leave(kvm);
 
 	if (kvm->arch.dsm_enabled && kvm->arch.dsm_thread != NULL) {
 		for (i = 0; i < kvm->arch.cluster_iplist_len; i ++)
@@ -1009,17 +997,15 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 
 	switch (ioctl) {
 	case KVM_GVM_SHM_ENABLE: {
-        struct kvm_gvm_shm p;
-        if (copy_from_user(&p, argp, sizeof(p)))
-            return -EFAULT;
-        r = kvm_gvm_time_ensure(kvm);
-        if (r)
-            return r;
-        mutex_lock(&kvm->arch.dsm_lock);
-        r = kvm_gvm_shm_enable(kvm, &p);
-        mutex_unlock(&kvm->arch.dsm_lock);
-        return r;
-    }
+		struct kvm_gvm_shm p;
+
+		if (copy_from_user(&p, argp, sizeof(p)))
+			return -EFAULT;
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = kvm_gvm_shm_enable(kvm, &p);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		return r;
+	}
 	case KVM_DSM_IPI : {
 		struct kvm_dipi_params params;
 		struct kvm_vcpu *vcpu = NULL;
@@ -1117,9 +1103,6 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 		if (copy_from_user(&params, argp, sizeof(params)))
 			goto out;
 
-		r = kvm_gvm_time_ensure(kvm);
-		if (r)
-			return r;
 		mutex_lock(&kvm->arch.dsm_lock);
 		r = kvm_dsm_init(kvm, &params);
 		mutex_unlock(&kvm->arch.dsm_lock);

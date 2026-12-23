@@ -46,7 +46,7 @@
 #include "hyperv.h"
 #include "smm.h"
 #include "dsm.h"
-#include "gvm-time.h"
+#include "gvm-shm.h"
 
 #ifndef CONFIG_X86_64
 #define mod_64(x, y) ((x) - (y) * div64_u64(x, y))

@@ -31,34 +31,6 @@
 #define KVM_HC_SCHED_YIELD		11
 #define KVM_HC_MAP_GPA_RANGE		12
 
-/* Private GiantVM ABI, x86-64 CPL0 only. No guest memory operands.
- * RAX: call number -> signed status; RBX: operation -> result;
- * RCX: publication value. QUERY returns the ABI magic in RBX.
- */
-#define KVM_HC_GVM_JIFFIES       0x47564d10
-#define KVM_GVM_JIFFIES_MAGIC    0x47564d4a49460001ULL
-#define KVM_GVM_JIFFIES_QUERY    0
-#define KVM_GVM_JIFFIES_READ     1
-#define KVM_GVM_JIFFIES_PUBLISH  2
-#define KVM_GVM_JIFFIES_INVALIDATE 3
-
-/* Coarse realtime: RAX=status, RBX=seconds/magic, RCX=nanoseconds.
- * Input RBX=operation, RCX=seconds, RDX=nanoseconds. No guest pointers.
- * Network operation numbers are distinct from the jiffies ABI.
- */
-#define KVM_GVM_PVTIME_QUERY 0x17
-#define KVM_GVM_PVTIME_MAGIC 0x47564d5056540001ULL
-#define KVM_GVM_COARSE_PAGE_QUERY 0x14
-#define KVM_GVM_COARSE_PAGE_PREPARE 0x15
-#define KVM_GVM_COARSE_PAGE_COMMIT 0x16
-
-#define KVM_HC_GVM_COARSE_TIME       0x47564d12
-#define KVM_GVM_COARSE_MAGIC         0x47564d4352530001ULL
-#define KVM_GVM_COARSE_QUERY         0x10
-#define KVM_GVM_COARSE_READ          0x11
-#define KVM_GVM_COARSE_PUBLISH       0x12
-#define KVM_GVM_COARSE_INVALIDATE    0x13
-
 /*
  * hypercalls use architecture specific
  */

@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Same-host CPU ownership, keyed by the shared session inode. */
+#include <linux/file.h>
+#include <linux/fs.h>
+#include "gvm-shm.h"
+
+struct gvm_shm_group {
+	struct list_head link;
+	struct file *file;
+	unsigned long members;
+};
+
+static LIST_HEAD(gvm_shm_groups);
+static DEFINE_MUTEX(gvm_shm_groups_lock);
+
+int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
+{
+	struct gvm_shm_group *g;
+	struct file *file;
+	int ret = 0;
+
+	lockdep_assert_held(&kvm->arch.dsm_lock);
+	if (p->nodes != 2 || p->node >= p->nodes || p->flags)
+		return -EINVAL;
+	if (kvm_gvm_active(kvm))
+		return -EBUSY;
+	file = fget(p->fd);
+	if (!file)
+		return -EBADF;
+	if (!S_ISREG(file_inode(file)->i_mode) ||
+	    (file->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE)) {
+		fput(file);
+		return -EINVAL;
+	}
+
+	mutex_lock(&gvm_shm_groups_lock);
+	list_for_each_entry(g, &gvm_shm_groups, link)
+		if (file_inode(g->file) == file_inode(file))
+			goto join;
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	g->file = get_file(file);
+	list_add_tail(&g->link, &gvm_shm_groups);
+join:
+	if (test_bit(p->node, &g->members)) {
+		ret = -EEXIST;
+		goto out;
+	}
+	__set_bit(p->node, &g->members);
+	kvm->arch.dsm_id = p->node;
+	WRITE_ONCE(kvm->arch.gvm_shm, g);
+out:
+	mutex_unlock(&gvm_shm_groups_lock);
+	fput(file);
+	return ret;
+}
+
+void kvm_gvm_shm_leave(struct kvm *kvm)
+{
+	struct gvm_shm_group *g = kvm->arch.gvm_shm;
+
+	if (!g)
+		return;
+	mutex_lock(&gvm_shm_groups_lock);
+	WRITE_ONCE(kvm->arch.gvm_shm, NULL);
+	__clear_bit(kvm->arch.dsm_id, &g->members);
+	if (!g->members) {
+		list_del(&g->link);
+		fput(g->file);
+		kfree(g);
+	}
+	mutex_unlock(&gvm_shm_groups_lock);
+}

@@ -1483,7 +1483,7 @@ struct kvm_arch {
 	u64 gvm_tsc_ratio;
 	u64 gvm_tsc_offset;
 	bool dsm_enabled;
-	bool gvm_shm_enabled;
+	struct gvm_shm_group *gvm_shm;
 	u32 dsm_transport;
 	const struct kvm_network_ops *dsm_network_ops;
 	int dsm_id;

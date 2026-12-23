@@ -1621,33 +1621,6 @@ struct kvm_gvm_shm {
 };
 #define KVM_GVM_SHM_ENABLE _IOW(KVMIO, 0xef, struct kvm_gvm_shm)
 
-/* Local HPET affine clock. This ioctl updates only host-private RAM.
- * ns = ns_base + ((host_tsc - tsc_base) * mult >> 32).
- * generation changes on HPET reset/VM pause; valid=0 revokes the mapping. */
-struct kvm_gvm_pvtime {
-    __u64 tsc_base, ns_base, mult, generation, valid, period_ns;
-};
-#define KVM_GVM_PVTIME_UPDATE _IOW(KVMIO, 0xee, struct kvm_gvm_pvtime)
-
-/* Private timekeeper read replica in the tail of the reserved PV time page.
- * PREPARE invalidates both copies before COMMIT exposes either new tuple. */
-#define GVM_TIME_DATA_OFFSET 3776
-#define GVM_TIME_DATA_MAGIC 0x47564d544b500001ULL
-#define GVM_TIME_DATA_PREPARE 1
-#define GVM_TIME_DATA_COMMIT 2
-struct kvm_gvm_time_data {
-    __u64 command, flags, hpet_generation, time_generation, clock_seq;
-    __u64 jiffies, tick_generation, tick_jiffies, tick_base, next_period;
-    __u64 timekeeper[11];
-};
-struct kvm_gvm_time_page {
-    __u64 sequence, magic;
-    struct kvm_gvm_time_data data;
-};
-#define KVM_GVM_TIME_DATA_UPDATE _IOW(KVMIO, 0xed, struct kvm_gvm_time_data)
-
-
-
 #define KVM_DSM_TRANSPORT_TCP 1
 #define KVM_DSM_TRANSPORT_RDMA 2
 #define KVM_DSM_SET_TRANSPORT _IOW(KVMIO, 0xf0, __u32)
