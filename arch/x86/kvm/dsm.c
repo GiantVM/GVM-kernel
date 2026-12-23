@@ -19,6 +19,7 @@
 #include "mmu.h"
 #include "ioapic.h"
 #include "gvm-shm.h"
+#include "gvm-irq.h"
 
 #include <linux/kthread.h>
 #include <linux/moduleparam.h>
@@ -989,6 +990,16 @@ out:
 
 extern int exit_flag;
 
+/*
+ * The VMX PID table includes parked vCPU replicas. Hardware IPI delivery
+ * would post to the replica, bypassing the distributed ICR interception.
+ * Inhibit per VM before the first KVM_RUN, including same-host SHM.
+ */
+static void gvm_inhibit_apicv(struct kvm *kvm)
+{
+	kvm_set_apicv_inhibit(kvm, APICV_INHIBIT_REASON_DISABLE);
+}
+
 long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 				  unsigned long arg)
 {
@@ -996,6 +1007,11 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 	int r;
 
 	switch (ioctl) {
+	case KVM_GVM_IRQ_LINKS:
+		mutex_lock(&kvm->arch.dsm_lock);
+		r = gvm_irq_attach(kvm, argp);
+		mutex_unlock(&kvm->arch.dsm_lock);
+		return r;
 	case KVM_GVM_SHM_ENABLE: {
 		struct kvm_gvm_shm p;
 
@@ -1003,6 +1019,8 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 			return -EFAULT;
 		mutex_lock(&kvm->arch.dsm_lock);
 		r = kvm_gvm_shm_enable(kvm, &p);
+		if (!r)
+			gvm_inhibit_apicv(kvm);
 		mutex_unlock(&kvm->arch.dsm_lock);
 		return r;
 	}
@@ -1105,6 +1123,8 @@ long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,
 
 		mutex_lock(&kvm->arch.dsm_lock);
 		r = kvm_dsm_init(kvm, &params);
+		if (!r)
+			gvm_inhibit_apicv(kvm);
 		mutex_unlock(&kvm->arch.dsm_lock);
 		return r;
 	}

@@ -47,6 +47,7 @@
 #include "smm.h"
 #include "dsm.h"
 #include "gvm-shm.h"
+#include "gvm-irq.h"
 
 #ifndef CONFIG_X86_64
 #define mod_64(x, y) ((x) - (y) * div64_u64(x, y))
@@ -837,6 +838,9 @@ int kvm_apic_set_irq(struct kvm_vcpu *vcpu, struct kvm_lapic_irq *irq,
 {
 	struct kvm_lapic *apic = vcpu->arch.apic;
 
+	if (unlikely(gvm_irq_remote(vcpu)))
+		return gvm_irq_send(vcpu, irq, dest_map);
+
     // if (unlikely(exit_flag == 1) && (vcpu->vcpu_id == 2)) {
 	// 	spin_lock(&gvm_lock);
 	// 	printk("--------------------------------vcpu2--------------------------------");
@@ -1574,6 +1578,11 @@ static void kvm_ioapic_send_eoi(struct kvm_lapic *apic, int vector)
 	int trigger_mode;
 
 	/* Eoi the ioapic only if the ioapic doesn't own the vector. */
+	if (unlikely(apic->vcpu->kvm->arch.gvm_irqs) &&
+	    gvm_irq_eoi(apic->vcpu, vector,
+			apic_test_vector(vector, apic->regs + APIC_TMR)))
+		return;
+
 	if (!kvm_ioapic_handles_vector(apic, vector))
 		return;
 
@@ -2716,6 +2725,8 @@ static int kvm_lapic_reg_write(struct kvm_lapic *apic, u32 reg, u32 val)
 	 * was toggled, the APIC ID changed, etc...   The maps are marked dirty
 	 * on relevant changes, i.e. this is a nop for most writes.
 	 */
+	if (!ret && unlikely(apic->vcpu->kvm->arch.gvm_irqs))
+		gvm_irq_apic_write(apic->vcpu, reg, val);
 	kvm_recalculate_apic_map(apic->vcpu->kvm);
 
 	return ret;
@@ -2749,8 +2760,8 @@ static int apic_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
 	val = *(u32*)data;
 	u32 reg = (offset & 0xff0);
 
-    if ((reg == APIC_ICR || reg == APIC_ICR2) &&
-        kvm_gvm_active(vcpu->kvm)) {
+	if ((reg == APIC_ICR || reg == APIC_ICR2) &&
+	    !vcpu->kvm->arch.gvm_irqs && kvm_gvm_active(vcpu->kvm)) {
 		int seq = atomic_inc_return(&kvm_icr_write_count);
         u32 dest_id = 0;
         kvm_lapic_reg_write(apic, reg, val);
@@ -3543,7 +3554,8 @@ static int kvm_lapic_msr_write(struct kvm_lapic *apic, u32 reg, u64 data)
 		int ret = kvm_x2apic_icr_write(apic, data);
 
 		/* INIT/SIPI and broadcasts miss the fixed-IPI fast path. */
-		if (!ret && kvm_gvm_active(apic->vcpu->kvm)) {
+		if (!ret && !apic->vcpu->kvm->arch.gvm_irqs &&
+		    kvm_gvm_active(apic->vcpu->kvm)) {
 			struct kvm_run *run = apic->vcpu->run;
 
 			/* Already delivered above; peers would only touch parked copies. */

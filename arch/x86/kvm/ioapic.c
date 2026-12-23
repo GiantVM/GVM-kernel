@@ -44,6 +44,7 @@
 #include <trace/events/kvm.h>
 
 #include "ioapic.h"
+#include "gvm-irq.h"
 #include "lapic.h"
 #include "irq.h"
 
@@ -188,6 +189,9 @@ static void ioapic_lazy_update_eoi(struct kvm_ioapic *ioapic, int irq)
 	union kvm_ioapic_redirect_entry *entry = &ioapic->redirtbl[irq];
 
 	kvm_for_each_vcpu(i, vcpu, ioapic->kvm) {
+		/* The parked LAPIC cannot tell us whether the real CPU has EOIed. */
+		if (gvm_irq_remote(vcpu))
+			continue;
 		if (!kvm_apic_match_dest(vcpu, NULL, APIC_DEST_NOSHORT,
 					 entry->fields.dest_id,
 					 entry->fields.dest_mode) ||

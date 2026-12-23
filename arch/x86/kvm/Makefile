@@ -24,7 +24,7 @@ kvm-$(CONFIG_KVM_SMM)	+= smm.o
 
 # Per-VM opt-in. Build the available backends with KVM, never link a
 # built-in KVM against a modular InfiniBand core.
-kvm-y += dsm.o dsm-util.o dsm-network.o ivy.o gvm-shm.o gvm-trace.o
+kvm-y += dsm.o dsm-util.o dsm-network.o ivy.o gvm-shm.o gvm-irq.o gvm-trace.o
 kvm-$(CONFIG_INET) += ktcp.o
 ifneq ($(filter y $(CONFIG_KVM),$(CONFIG_INFINIBAND)),)
 ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)

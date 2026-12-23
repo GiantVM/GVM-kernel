@@ -1219,6 +1219,16 @@ struct kvm_ppc_resize_hpt {
 #define KVM_CAP_X86_DSM 236
 /* GiantVM private KVM_CHECK_EXTENSION: supported per-VM backends. */
 #define KVM_CAP_GVM_TRANSPORTS 0x47564d01
+/* One connected IRQ stream per peer, indexed by DSM node ID. */
+#define KVM_CAP_GVM_IRQ_LINKS 0x47564d03
+struct kvm_gvm_irq_links {
+	__u32 nodes;
+	__u32 cpus;
+	__aligned_u64 fds;
+	__aligned_u64 apic_ids;
+};
+#define KVM_GVM_IRQ_LINKS _IOW(KVMIO, 0xeb, struct kvm_gvm_irq_links)
+
 /* Returns host TSC kHz when fine-grained scaling is available. */
 #define KVM_CAP_GVM_TSC 0x47564d02
 struct kvm_gvm_tsc {

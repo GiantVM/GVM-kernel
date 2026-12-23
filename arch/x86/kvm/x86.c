@@ -21,6 +21,7 @@
 #include "irq.h"
 #include "ioapic.h"
 #include "gvm-shm.h"
+#include "gvm-irq.h"
 #include "mmu.h"
 #include "i8254.h"
 #include "tss.h"
@@ -4693,6 +4694,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_IRQFD_RESAMPLE:
 		r = 1;
 		break;
+	case KVM_CAP_GVM_IRQ_LINKS:
+		r = IS_ENABLED(CONFIG_INET);
+		break;
 	case KVM_CAP_GVM_TSC:
 		r = kvm_caps.has_tsc_control && !kvm_check_tsc_unstable() &&
 		    boot_cpu_has(X86_FEATURE_CONSTANT_TSC) &&
@@ -7439,7 +7443,7 @@ static int vcpu_mmio_write(struct kvm_vcpu *vcpu, gpa_t addr, int len,
 		n = min(len, 8);
 		if (!(lapic_in_kernel(vcpu) &&
 		      !kvm_iodevice_write(vcpu, &vcpu->arch.apic->dev, addr, n, v))
-		    && kvm_io_bus_write(vcpu, KVM_MMIO_BUS, addr, n, v))
+		    && gvm_irq_bus_write(vcpu, KVM_MMIO_BUS, addr, n, v))
 			break;
 		handled += n;
 		addr += n;
@@ -7460,7 +7464,7 @@ static int vcpu_mmio_read(struct kvm_vcpu *vcpu, gpa_t addr, int len, void *v)
 		if (!(lapic_in_kernel(vcpu) &&
 		      !kvm_iodevice_read(vcpu, &vcpu->arch.apic->dev,
 					 addr, n, v))
-		    && kvm_io_bus_read(vcpu, KVM_MMIO_BUS, addr, n, v))
+		    && gvm_irq_bus_read(vcpu, KVM_MMIO_BUS, addr, n, v))
 			break;
 		trace_kvm_mmio(KVM_TRACE_MMIO_READ, n, addr, v);
 		handled += n;
@@ -8123,9 +8127,9 @@ static int emulator_pio_in_out(struct kvm_vcpu *vcpu, int size,
 	WARN_ON_ONCE(vcpu->arch.pio.count);
 	for (i = 0; i < count; i++) {
 		if (in)
-			r = kvm_io_bus_read(vcpu, KVM_PIO_BUS, port, size, data);
+			r = gvm_irq_bus_read(vcpu, KVM_PIO_BUS, port, size, data);
 		else
-			r = kvm_io_bus_write(vcpu, KVM_PIO_BUS, port, size, data);
+			r = gvm_irq_bus_write(vcpu, KVM_PIO_BUS, port, size, data);
 
 		if (r) {
 			if (i == 0)
@@ -12889,6 +12893,7 @@ EXPORT_SYMBOL_GPL(__x86_set_memory_region);
 
 void kvm_arch_pre_destroy_vm(struct kvm *kvm)
 {
+	gvm_irq_stop(kvm);
 	kvm_mmu_pre_destroy_vm(kvm);
 }
 
@@ -12918,6 +12923,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 	kfree(srcu_dereference_check(kvm->arch.pmu_event_filter, &kvm->srcu, 1));
 	kvm_mmu_uninit_vm(kvm);
 	kvm_page_track_cleanup(kvm);
+	gvm_irq_free(kvm);
 	kvm_dsm_free(kvm);
 	kvm_xen_destroy_vm(kvm);
 	kvm_hv_destroy_vm(kvm);

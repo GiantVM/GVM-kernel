@@ -11,6 +11,7 @@
 #include "posted_intr.h"
 #include "trace.h"
 #include "vmx.h"
+#include "gvm-shm.h"
 
 /*
  * Maintain a per-CPU list of vCPUs that need to be awakened by wakeup_handler()
@@ -134,7 +135,7 @@ after_clear_sn:
 
 static bool vmx_can_use_vtd_pi(struct kvm *kvm)
 {
-	return irqchip_in_kernel(kvm) && enable_apicv &&
+	return !kvm_gvm_active(kvm) && irqchip_in_kernel(kvm) && enable_apicv &&
 		kvm_arch_has_assigned_device(kvm) &&
 		irq_remapping_cap(IRQ_POSTING_CAP);
 }
