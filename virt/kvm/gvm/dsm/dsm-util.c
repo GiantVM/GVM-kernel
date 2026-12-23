@@ -35,78 +35,6 @@ int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr)
 	return 0;
 }
 
-int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
-		unsigned long npages)
-{
-	unsigned long i;
-	int ret = 0;
-// printk("dsm_create_memslot");
-	slot->vfn_dsm_state = kvm_kvzalloc(npages * sizeof(*slot->vfn_dsm_state));
-	if (!slot->vfn_dsm_state)
-		return -ENOMEM;
-
-	slot->rmap = kvm_kvzalloc(npages * sizeof(*slot->rmap));
-	if (!slot->rmap) {
-		ret = -ENOMEM;
-		goto out_free_dsm_state;
-	}
-
-	slot->backup_rmap = kvm_kvzalloc(npages * sizeof(*slot->backup_rmap));
-	if (!slot->backup_rmap) {
-		ret = -ENOMEM;
-		goto out_free_rmap;
-	}
-
-	slot->rmap_lock = kmalloc(sizeof(*slot->rmap_lock), GFP_KERNEL);
-	if (!slot->rmap_lock) {
-		ret = -ENOMEM;
-		goto out_free_backup_rmap;
-	}
-	mutex_init(slot->rmap_lock);
-
-	for (i = 0; i < npages; i++) {
-#ifdef IVY_KVM_DSM
-		mutex_init(&slot->vfn_dsm_state[i].fast_path_lock);
-#endif
-		mutex_init(&slot->vfn_dsm_state[i].lock);
-	}
-
-	return ret;
-
-out_free_backup_rmap:
-	kvfree(slot->backup_rmap);
-out_free_rmap:
-	kvfree(slot->rmap);
-out_free_dsm_state:
-	kvfree(slot->vfn_dsm_state);
-	return ret;
-}
-
-int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
-		unsigned long npages)
-{
-	int ret, i;
-// printk("insert_hvaslot");
-	if (slots->used_slots == KVM_MEM_SLOTS_NUM) {
-		printk(KERN_ERR "kvm-dsm: all slots are used, no more space for new hvaslot[%llu,%lu]\n",
-				start, npages);
-		return -EINVAL;
-	}
-
-	for (i = slots->used_slots++; i > pos; i--) {
-		slots->memslots[i] = slots->memslots[i - 1];
-	}
-
-	slots->memslots[i].base_vfn = start;
-	slots->memslots[i].npages = npages;
-	printk("kvm-dsm: create new hvaslot[%llu,%lu]\n",start, npages);
-	ret = dsm_create_memslot(&slots->memslots[i], npages);
-	if (ret < 0)
-		return ret;
-
-	return 0;
-}
-
 void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, 
 	hfn_t vfn, struct kvm_memory_slot *memslot)
 {
@@ -320,7 +248,7 @@ void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
 struct dsm_profile_info {
 	hfn_t vfn;
 	gfn_t gfn;
-	bool is_smm;
+	u8 as_id;
 	unsigned read_pf;
 	unsigned write_pf;
 };
@@ -355,7 +283,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 					read_most[i].write_pf = READ_ONCE(info->write_pf);
 					read_most[i].vfn = slot->base_vfn + k;
 					read_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &read_most[i].is_smm, NULL,NULL);
+							slot->base_vfn + k, &read_most[i].as_id, NULL,NULL);
 				}
 				if (READ_ONCE(info->write_pf) > write_faults && (i == 0 ||
 							READ_ONCE(info->write_pf) < write_most[i - 1].write_pf)) {
@@ -364,7 +292,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 					write_most[i].write_pf = READ_ONCE(info->write_pf);
 					write_most[i].vfn = slot->base_vfn + k;
 					write_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &write_most[i].is_smm, NULL,NULL);
+							slot->base_vfn + k, &write_most[i].as_id, NULL,NULL);
 				}
 			}
 		}
@@ -377,7 +305,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
 	for (i = 0; i < N && read_most[i].read_pf; i++) {
 		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", read_most[i].vfn,
-				read_most[i].gfn, (int)read_most[i].is_smm,
+				read_most[i].gfn, (int)read_most[i].as_id,
 				read_most[i].read_pf, read_most[i].write_pf);
 	}
 
@@ -386,7 +314,7 @@ void kvm_dsm_report_profile(struct kvm *kvm)
 	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
 	for (i = 0; i < N && write_most[i].write_pf; i++) {
 		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", write_most[i].vfn,
-				write_most[i].gfn, (int)write_most[i].is_smm,
+				write_most[i].gfn, (int)write_most[i].as_id,
 				write_most[i].read_pf, write_most[i].write_pf);
 	}
 

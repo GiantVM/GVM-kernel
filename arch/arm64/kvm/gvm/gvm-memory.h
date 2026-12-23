@@ -1,9 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-static inline bool gvm_in_smm(struct kvm_vcpu *vcpu)
-{
-	return false;
-}
-
 static inline bool gvm_uses_shm(struct kvm *kvm)
 {
 	return false;

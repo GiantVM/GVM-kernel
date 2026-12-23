@@ -28,7 +28,7 @@ static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 	struct kvm_memory_slot *memslot;
 	hfn_t vfn, vfn_end;
 	gfn_t gfn;
-	bool is_smm;
+	u8 as_id;
 	unsigned long npages, gfn_npages, i, j;
 	unsigned long hva_start, hva_end, l;
 	void __user *user_buf, *ram;
@@ -61,16 +61,18 @@ static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		}
 
 		for (i = 0; i < npages; i += gfn_npages) {
-			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &is_smm, NULL,NULL);
-			memslot = __gfn_to_memslot(__kvm_memslots(kvm, is_smm), gfn);
-			if (!memslot) {
+			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &as_id, NULL,NULL);
+			memslot = gfn == (gfn_t)-1 ? NULL :
+				__gfn_to_memslot(__kvm_memslots(kvm, as_id), gfn);
+			if (!gvm_dsm_slot(memslot) ||
+			    __gfn_to_vfn_memslot(memslot, gfn) != vfn + i) {
 				ret = -EFAULT;
 				goto out_unlock;
 			}
 			gfn_npages = min(npages - i, (unsigned long)(memslot->base_gfn +
 						memslot->npages - gfn));
 			for (j = 0; j < gfn_npages; j++) {
-				ret = kvm_dsm_page_fault(kvm, memslot, gfn + j, is_smm, write);
+				ret = kvm_dsm_page_fault(kvm, memslot, gfn + j, as_id, write);
 				if (ret < 0)
 					goto out_unlock;
 			}
@@ -117,7 +119,7 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 	struct kvm_memory_slot *memslot;
 	hfn_t vfn, vfn_end;
 	gfn_t gfn;
-	bool is_smm;
+	u8 as_id;
 	unsigned long npages, gfn_npages, i, j;
 	int idx, ret = 0;
 
@@ -158,8 +160,14 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 		}
 
 		for (i = 0; i < npages; i += gfn_npages) {
-			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &is_smm, NULL,NULL);
-			memslot = __gfn_to_memslot(__kvm_memslots(kvm, is_smm), gfn);
+			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &as_id, NULL,NULL);
+			memslot = gfn == (gfn_t)-1 ? NULL :
+				__gfn_to_memslot(__kvm_memslots(kvm, as_id), gfn);
+			if (!gvm_dsm_slot(memslot) ||
+			    __gfn_to_vfn_memslot(memslot, gfn) != vfn + i) {
+				ret = -EFAULT;
+				goto out_unlock;
+			}
 			gfn_npages = min(npages - i, (unsigned long)(memslot->base_gfn +
 						memslot->npages - gfn));
 			for (j = 0; j < gfn_npages; j++) {
@@ -169,7 +177,7 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 				 * needed by a later write mapping on the same page.
 				 * Keep the original DMA direction for pin accounting.
 				 */
-				ret = kvm_dsm_page_fault(kvm, memslot, gfn + j, is_smm, true);
+				ret = kvm_dsm_page_fault(kvm, memslot, gfn + j, as_id, true);
 				if (ret < 0)
 					goto out_unlock;
 			}

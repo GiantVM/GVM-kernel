@@ -48,12 +48,12 @@ static kvm_dsm_rmap_t *kvm_dsm_rmap_head(struct kvm_dsm_memory_slot *slot,
 	return backup ? &slot->backup_rmap[idx] : &slot->rmap[idx];
 }
 
-static gfn_t kvm_dsm_decode_gfn(gfn_t encoded, bool *is_smm)
+static gfn_t kvm_dsm_decode_gfn(gfn_t encoded, u8 *as_id)
 {
-	if (is_smm)
-		*is_smm = !!(encoded & GFN_SMM_MASK);
+	if (as_id)
+		*as_id = FIELD_GET(GFN_AS_MASK, encoded);
 
-	return (encoded & ~(GFN_PRESENT_MASK | GFN_SMM_MASK)) >> 1;
+	return (encoded & ~(GFN_PRESENT_MASK | GFN_AS_MASK)) >> 1;
 }
 
 static int kvm_dsm_gfn_list_add(gfn_t gfn, kvm_dsm_rmap_t *head)
@@ -175,7 +175,7 @@ void kvm_dsm_free_rmap(struct kvm *kvm, struct kvm_dsm_memory_slot *slot)
 }
 
 gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup,
-			   hfn_t vfn, bool *is_smm, int *iter_idx,
+			   hfn_t vfn, u8 *as_id, int *iter_idx,
 			   struct kvm_memory_slot *memslot)
 {
 	kvm_dsm_rmap_t iter;
@@ -194,7 +194,7 @@ gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup,
 	for (iter = *head; iter.value;) {
 		gfn_t encoded = rmap_pop(&iter);
 		if (!iter_idx || count++ == *iter_idx) {
-			gfn = kvm_dsm_decode_gfn(encoded, is_smm);
+			gfn = kvm_dsm_decode_gfn(encoded, as_id);
 			if (iter_idx)
 				*iter_idx = count;
 			goto out_unlock;
@@ -210,8 +210,11 @@ out_unlock:
 		return gfn;
 
 fallback:
-	if (memslot)
+	if (memslot) {
+		if (as_id)
+			*as_id = memslot->as_id;
 		return vfn - slot->base_vfn + memslot->base_gfn;
+	}
 	return ~0ULL;
 }
 
@@ -247,10 +250,10 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 
 	for (iter = *head; iter.value;) {
 		gfn_t encoded = rmap_pop(&iter);
-		bool is_smm = false;
-		gfn_t gfn = kvm_dsm_decode_gfn(encoded, &is_smm);
+		u8 as_id = 0;
+		gfn_t gfn = kvm_dsm_decode_gfn(encoded, &as_id);
 
-		memslots = __kvm_memslots(kvm, is_smm);
+		memslots = __kvm_memslots(kvm, as_id);
 		target_slot = __gfn_to_memslot(memslots, gfn);
 		if (!target_slot || target_slot->flags & KVM_MEMSLOT_INVALID)
 			continue;

@@ -24,14 +24,6 @@
 
 #include "gvm-ops.h"
 
-/* The virt board places flash and per-vCPU PV time below RAM. */
-static bool kvm_dsm_memslot_is_ram(const struct kvm_memory_slot *slot)
-{
-	return slot && slot->id < KVM_USER_MEM_SLOTS &&
-	       !(slot->flags & KVM_MEMSLOT_INVALID) &&
-	       slot->base_gfn >= (SZ_1G >> PAGE_SHIFT);
-}
-
 static struct kvm_pgtable *hyp_pgtable;
 static DEFINE_MUTEX(kvm_hyp_pgd_mutex);
 
@@ -1422,7 +1414,8 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
 	struct kvm_pgtable *pgt;
 	bool dsm_enabled = READ_ONCE(kvm->arch.dsm_enabled) &&
-			   kvm_dsm_memslot_is_ram(memslot);
+			   gvm_dsm_slot(memslot) &&
+			   !xa_load(&kvm->arch.gvm_pvtime, fault_ipa >> PAGE_SHIFT);
 	bool dsm_acquired = false;
 	int dsm_access;
 
@@ -1611,8 +1604,8 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 	else if (cpus_have_const_cap(ARM64_HAS_CACHE_DIC))
 		prot |= KVM_PGTABLE_PROT_X;
 
-	if (dsm_enabled && !device)
-		prot &= dsm_access | KVM_PGTABLE_PROT_X;
+	if (dsm_enabled && !device && dsm_access != GVM_ACCESS_WRITE)
+		prot &= ~KVM_PGTABLE_PROT_W;
 
 	/*
 	 * Under the premise of getting a FSC_PERM fault, we just need to relax
@@ -2006,32 +1999,6 @@ void kvm_arch_commit_memory_region(struct kvm *kvm,
 				   enum kvm_mr_change change)
 {
 	bool log_dirty_pages = new && new->flags & KVM_MEM_LOG_DIRTY_PAGES;
-	int ret;
-
-	if (kvm->arch.dsm_enabled) {
-		if ((change == KVM_MR_DELETE || change == KVM_MR_MOVE) &&
-		    kvm_dsm_memslot_is_ram(old))
-			kvm_gvm_remove_memslot(kvm, old);
-
-		if ((change == KVM_MR_CREATE || change == KVM_MR_MOVE) && new &&
-		    kvm_dsm_memslot_is_ram(new)) {
-			ret = kvm_gvm_register_memslot_hva(kvm,
-					(struct kvm_memory_slot *)new,
-					new->npages);
-			if (ret)
-				printk(KERN_ERR "GVM DSM memslot commit: register hva failed node=%u id=%d ret=%d\n",
-				       READ_ONCE(kvm->arch.dsm_id), new->id, ret);
-			else {
-				ret = kvm_gvm_add_memslot(kvm,
-						(struct kvm_memory_slot *)new,
-						0);
-				if (ret)
-					printk(KERN_ERR "GVM DSM memslot commit: add memslot failed node=%u id=%d ret=%d\n",
-					       READ_ONCE(kvm->arch.dsm_id),
-					       new->id, ret);
-			}
-		}
-	}
 
 	/*
 	 * At this point memslot has been committed and there is an

@@ -98,6 +98,12 @@ int kvm_arm_pvtime_set_attr(struct kvm_vcpu *vcpu,
 		ret = -EINVAL;
 	srcu_read_unlock(&kvm->srcu, idx);
 
+	/* Host-written steal time is local to each owner. Multiple vCPUs
+	 * can share a page, and the IPA is supplied by the VMM.
+	 */
+	if (!ret && READ_ONCE(kvm->arch.dsm_enabled))
+		ret = xa_err(xa_store(&kvm->arch.gvm_pvtime, ipa >> PAGE_SHIFT,
+				      xa_mk_value(1), GFP_KERNEL));
 	if (!ret)
 		vcpu->arch.steal.base = ipa;
 

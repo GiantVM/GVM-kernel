@@ -285,6 +285,7 @@ struct kvm_arch {
 	 */
 	struct kvm_protected_vm pkvm;
 
+	struct xarray gvm_pvtime;
 	bool dsm_enabled;
 	int dsm_id;
 	const struct kvm_gvm_ops *gvm_ops;

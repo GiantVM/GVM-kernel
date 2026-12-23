@@ -139,6 +139,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 {
 	int ret;
 
+	xa_init(&kvm->arch.gvm_pvtime);
 	mutex_init(&kvm->arch.config_lock);
 
 #ifdef CONFIG_LOCKDEP
@@ -214,6 +215,7 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 
 	kvm_destroy_vcpus(kvm);
 	kvm_gvm_destroy(kvm);
+	xa_destroy(&kvm->arch.gvm_pvtime);
 
 	kvm_unshare_hyp(kvm, kvm + 1);
 

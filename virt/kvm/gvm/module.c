@@ -68,9 +68,7 @@ static struct kvm_gvm_ops gvm_ops __ro_after_init = {
 	.vcpu_acquire = kvm_dsm_vcpu_acquire,
 	.release = kvm_dsm_release,
 	.vcpu_release = kvm_dsm_vcpu_release,
-	.register_memslot_hva = kvm_dsm_register_memslot_hva,
-	.add_memslot = kvm_dsm_add_memslot,
-	.remove_memslot = kvm_dsm_remove_memslot,
+	.prepare_memslot = kvm_dsm_prepare_memslot,
 };
 
 static int __init gvm_init(void)

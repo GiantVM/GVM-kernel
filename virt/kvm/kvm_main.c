@@ -16,6 +16,9 @@
 #include <kvm/iodev.h>
 
 #include <linux/kvm_host.h>
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+#include "gvm-ops.h"
+#endif
 #include <linux/kvm.h>
 #include <linux/module.h>
 #include <linux/errno.h>
@@ -1667,7 +1670,14 @@ static int kvm_prepare_memory_region(struct kvm *kvm,
 		}
 	}
 
-	r = kvm_arch_prepare_memory_region(kvm, old, new, change,mem);
+	r = kvm_arch_prepare_memory_region(kvm, old, new, change, mem);
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+	if (!r) {
+		r = kvm_gvm_prepare_memslot(kvm, old, new, change);
+		if (r && new)
+			kvm_arch_free_memslot(kvm, new);
+	}
+#endif
 
 	/* Free the bitmap on failure if it was allocated above. */
 	if (r && new && new->dirty_bitmap && (!old || !old->dirty_bitmap))
@@ -2066,10 +2076,6 @@ int __kvm_set_memory_region(struct kvm *kvm,
 	new->flags = mem->flags;
 	new->userspace_addr = mem->userspace_addr;
 
-	// if (change == KVM_MR_CREATE || change == KVM_MR_MOVE) {
-	// 	kvm_dsm_add_memslot(kvm, &new, mem->slot >> 16);
-		
-	// }
 	r = kvm_set_memslot(kvm, old, new, change,mem);
 	if (r)
 		kfree(new);

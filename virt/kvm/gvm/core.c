@@ -106,7 +106,7 @@ int kvm_gvm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 		return ops->vcpu_acquire_page(vcpu, slot, gfn, write);
 	if (slot)
 		*slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
-	return ACC_ALL;
+	return GVM_ACCESS_WRITE;
 }
 
 void kvm_gvm_vcpu_release_page(struct kvm_vcpu *vcpu,
@@ -127,7 +127,7 @@ int kvm_gvm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
 		return ops->acquire(kvm, slots, gpa, len, write);
 	if (slots)
 		*slots = __kvm_memslots(kvm, 0);
-	return ACC_ALL;
+	return GVM_ACCESS_WRITE;
 }
 
 int kvm_gvm_vcpu_acquire(struct kvm_vcpu *vcpu, struct kvm_memslots **slots,
@@ -139,7 +139,7 @@ int kvm_gvm_vcpu_acquire(struct kvm_vcpu *vcpu, struct kvm_memslots **slots,
 		return ops->vcpu_acquire(vcpu, slots, gpa, len, write);
 	if (slots)
 		*slots = kvm_vcpu_memslots(vcpu);
-	return ACC_ALL;
+	return GVM_ACCESS_WRITE;
 }
 
 void kvm_gvm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
@@ -160,32 +160,14 @@ void kvm_gvm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 		ops->vcpu_release(vcpu, slots, gpa, len);
 }
 
-int kvm_gvm_register_memslot_hva(struct kvm *kvm, struct kvm_memory_slot *slot,
-		unsigned long npages)
+int kvm_gvm_prepare_memslot(struct kvm *kvm, const struct kvm_memory_slot *old,
+			    struct kvm_memory_slot *new, enum kvm_mr_change change)
 {
 	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
 
-	if (ops)
-		return ops->register_memslot_hva(kvm, slot, npages);
-	return 0;
-}
-
-int kvm_gvm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
-		int as_id)
-{
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
-
-	if (ops)
-		return ops->add_memslot(kvm, slot, as_id);
-	return 0;
-}
-
-void kvm_gvm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
-{
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
-
-	if (ops)
-		ops->remove_memslot(kvm, slot);
+	if (!ops || !READ_ONCE(kvm->arch.dsm_enabled) || change == KVM_MR_FLAGS_ONLY)
+		return 0;
+	return ops->prepare_memslot(kvm, old, new);
 }
 
 /* Private interface between the paired KVM and GiantVM builds. */

@@ -23,9 +23,7 @@ struct kvm_gvm_ops {
 	typeof(&kvm_dsm_vcpu_acquire) vcpu_acquire;
 	typeof(&kvm_dsm_release) release;
 	typeof(&kvm_dsm_vcpu_release) vcpu_release;
-	typeof(&kvm_dsm_register_memslot_hva) register_memslot_hva;
-	typeof(&kvm_dsm_add_memslot) add_memslot;
-	typeof(&kvm_dsm_remove_memslot) remove_memslot;
+	typeof(&kvm_dsm_prepare_memslot) prepare_memslot;
 };
 
 void gvm_arch_init(struct kvm_gvm_ops *ops);
@@ -48,9 +46,6 @@ void kvm_gvm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
 		unsigned long len);
 void kvm_gvm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 		gpa_t gpa, unsigned long len);
-int kvm_gvm_register_memslot_hva(struct kvm *kvm, struct kvm_memory_slot *slot,
-		unsigned long npages);
-int kvm_gvm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
-		int as_id);
-void kvm_gvm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot);
+int kvm_gvm_prepare_memslot(struct kvm *kvm, const struct kvm_memory_slot *old,
+			    struct kvm_memory_slot *new, enum kvm_mr_change change);
 #endif

@@ -3,6 +3,7 @@
 
 #include <linux/kvm_host.h>
 #include "gvm-types.h"
+#include <linux/bitfield.h>
 #include <linux/jhash.h>
 #include <linux/net.h>
 
@@ -15,7 +16,7 @@ struct dsm_request {
 	u32 bytes;
 	gfn_t gfn;
 	unsigned char req_type;
-	bool is_smm;
+	u8 as_id;
 
 	/*
 	 * If version of two pages in different nodes are the same, the contents
@@ -36,7 +37,15 @@ struct dsm_request {
 #define DSM_MSI_STATE_MASK  3
 
 #define GFN_PRESENT_MASK    (1ULL << 63)
-#define GFN_SMM_MASK        (1ULL << 62)
+#define GFN_AS_MASK          GENMASK_ULL(62, 55)
+
+static inline gfn_t gvm_encode_gfn(gfn_t gfn, u8 as_id)
+{
+	/* Bit 0 tags inline entries. The request carries one byte of AS ID. */
+	BUILD_BUG_ON(KVM_ADDRESS_SPACE_NUM > 256);
+	BUILD_BUG_ON(64 - PAGE_SHIFT > 54);
+	return GFN_PRESENT_MASK | FIELD_PREP(GFN_AS_MASK, as_id) | (gfn << 1);
+}
 
 #ifdef KVM_DSMPF_DEBUG
 #define dsmpf_debug(fmt, ...) printk(KERN_DEBUG "%s: " fmt,		\
@@ -61,8 +70,18 @@ extern bool kvm_dsm_dbg_verbose;
 #endif
 
 
-#include "gvm-access.h"
-#define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
+/* A write grant includes read access. Execution is decided by the MMU. */
+enum gvm_access {
+	GVM_ACCESS_NONE,
+	GVM_ACCESS_READ,
+	GVM_ACCESS_WRITE,
+};
+
+static inline bool gvm_dsm_slot(const struct kvm_memory_slot *slot)
+{
+	return slot && slot->id < KVM_USER_MEM_SLOTS &&
+	       !(slot->flags & (KVM_MEMSLOT_INVALID | KVM_MEM_READONLY));
+}
 
 #define DSM_DMA_MAX SZ_64K
 #define DSM_FRAME_MAX (DSM_DMA_MAX + sizeof(struct dsm_request))
@@ -107,7 +126,7 @@ extern void kvm_dsm_rmap_remove(struct kvm *kvm,struct kvm_dsm_memory_slot *slot
 		gfn_t gfn, hfn_t vfn, unsigned long npages);
 extern void kvm_dsm_free_rmap(struct kvm *kvm,struct kvm_dsm_memory_slot *slot);
 extern gfn_t __kvm_dsm_vfn_to_gfn(struct kvm_dsm_memory_slot *slot, bool backup,
-		hfn_t vfn, bool *is_smm, int *iter_idx,struct kvm_memory_slot *memslot);
+		hfn_t vfn, u8 *as_id, int *iter_idx,struct kvm_memory_slot *memslot);
 extern void kvm_dsm_apply_access_right(struct kvm *kvm,
 		struct kvm_dsm_memory_slot *slot, hfn_t vfn, unsigned long dsm_access);
 
@@ -136,7 +155,7 @@ static inline struct kvm_dsm_memslots *__kvm_hvaslots(struct kvm *kvm)
 			|| lockdep_is_held(&kvm->slots_lock));
 }
 
-static inline hfn_t __gfn_to_vfn_memslot(struct kvm_memory_slot *slot, gfn_t gfn)
+static inline hfn_t __gfn_to_vfn_memslot(const struct kvm_memory_slot *slot, gfn_t gfn)
 {
 	return (slot->userspace_addr >> PAGE_SHIFT) + (gfn - slot->base_gfn);
 }
@@ -174,7 +193,7 @@ search_hvaslots(struct kvm_dsm_memslots *slots, hfn_t vfn)
 }
 
 static inline struct kvm_dsm_memory_slot *
-gfn_to_hvaslot(struct kvm *kvm, struct kvm_memory_slot *slot, gfn_t gfn)
+gfn_to_hvaslot(struct kvm *kvm, const struct kvm_memory_slot *slot, gfn_t gfn)
 {
 	return search_hvaslots(__kvm_hvaslots(kvm), __gfn_to_vfn_memslot(slot, gfn));
 }
@@ -186,11 +205,6 @@ vfn_to_hvaslot(struct kvm *kvm, hfn_t vfn)
 }
 
 int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr);
-int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
-		unsigned long npages);
-int insert_hvaslot(struct kvm_dsm_memslots *slots, int pos, hfn_t start,
-		unsigned long npages);
-
 void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
 void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
 int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn);

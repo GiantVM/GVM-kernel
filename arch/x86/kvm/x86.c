@@ -13007,10 +13007,6 @@ static int kvm_alloc_memslot_metadata(struct kvm *kvm,
 
 	if (kvm_page_track_create_memslot(kvm, slot, npages))
 		goto out_free;
-	if (kvm_gvm_register_memslot_hva(kvm, slot, npages)) {
-		kvm_page_track_free_memslot(slot);
-		goto out_free;
-	}
 	return 0;
 
 out_free:
@@ -13055,10 +13051,7 @@ int kvm_arch_prepare_memory_region(struct kvm *kvm,
 	if (change == KVM_MR_CREATE || change == KVM_MR_MOVE) {
 		if ((new->base_gfn + new->npages - 1) > kvm_mmu_max_gfn())
 			return -EINVAL;
-		int r = kvm_alloc_memslot_metadata(kvm, new);
-		kvm_gvm_add_memslot(kvm, new, mem->slot >> 16);
-
-		return r;
+		return kvm_alloc_memslot_metadata(kvm, new);
 	}
 
 	if (change == KVM_MR_FLAGS_ONLY)

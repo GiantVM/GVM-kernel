@@ -4458,9 +4458,16 @@ out_unlock:
 }
 
 
-static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int dsm_access)
+static unsigned int gvm_spte_access(enum gvm_access access)
 {
-	int r;
+	if (access == GVM_ACCESS_WRITE)
+		return ACC_ALL;
+	return access == GVM_ACCESS_READ ? ACC_ALL & ~ACC_WRITE_MASK : 0;
+}
+
+static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
+{
+	int r, dsm_access;
 	// printk("4407\n");
 	/* Dummy roots are used only for shadowing bad guest roots. */
 	if (WARN_ON_ONCE(kvm_mmu_is_dummy_root(vcpu->arch.mmu->root.hpa)))
@@ -4503,7 +4510,7 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 	if (r)
 		goto out_unlock;
 
-	r = direct_map(vcpu, fault,dsm_access);
+	r = direct_map(vcpu, fault, gvm_spte_access(dsm_access));
 	write_unlock(&vcpu->kvm->mmu_lock);
 	kvm_gvm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
 	/* Drop the reference taken by kvm_faultin_pfn(). */
@@ -4589,7 +4596,7 @@ static int kvm_tdp_mmu_page_fault(struct kvm_vcpu *vcpu,
 	write_lock(&vcpu->kvm->mmu_lock);
 	if (is_page_fault_stale(vcpu, fault))
 		goto out_unlock;
-	r = kvm_tdp_mmu_map(vcpu, fault,dsm_access);
+	r = kvm_tdp_mmu_map(vcpu, fault, gvm_spte_access(dsm_access));
 
 out_unlock:
 	write_unlock(&vcpu->kvm->mmu_lock);
@@ -4613,8 +4620,7 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 	 * Note, KVM may still ultimately ignore guest MTRRs for certain PFNs,
 	 * e.g. KVM will force UC memtype for host MMIO.
 	 */
-	int dsm_access;
-	
+
 	if (shadow_memtype_mask && kvm_arch_has_noncoherent_dma(vcpu->kvm)) {
 		for ( ; fault->max_level > PG_LEVEL_4K; --fault->max_level) {
 			int page_num = KVM_PAGES_PER_HPAGE(fault->max_level);
@@ -4630,7 +4636,7 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 	if (tdp_mmu_enabled)
 		return kvm_tdp_mmu_page_fault(vcpu, fault);
 #endif
-	return direct_page_fault(vcpu, fault,dsm_access);
+	return direct_page_fault(vcpu, fault);
 }
 
 bool kvm_gvm_restrict(struct kvm *kvm, struct kvm_memory_slot *slot,

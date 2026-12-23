@@ -12,7 +12,7 @@
 #endif
 
 int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
-		gfn_t gfn, bool is_smm, int write);
+		gfn_t gfn, u8 as_id, int write);
 long gvm_dma_ioctl(struct kvm *kvm, unsigned int ioctl, void __user *argp);
 int kvm_dsm_acquire_page(struct kvm *kvm, struct kvm_memory_slot **slot,
 		gfn_t gfn, bool write);
@@ -35,11 +35,7 @@ void kvm_dsm_stop(struct kvm *kvm);
 void kvm_dsm_free(struct kvm *kvm);
 long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl, unsigned long arg);
 
-int kvm_dsm_register_memslot_hva(struct kvm *kvm, struct kvm_memory_slot *slot,
-		unsigned long npages);
-int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
-		int as_id);
-void kvm_dsm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot);
-
+int kvm_dsm_prepare_memslot(struct kvm *kvm, const struct kvm_memory_slot *old,
+			    struct kvm_memory_slot *new);
 
 #endif /* KVM_GVM_DSM_H */

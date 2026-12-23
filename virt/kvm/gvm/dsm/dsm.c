@@ -50,262 +50,38 @@ MODULE_PARM_DESC(dsm_conn_threads,
 	"DSM request handlers per accepted RDMA/TCP connection (1-256, default 16; load-time only)");
 
 /*
- * The old dsm_memslots are free here rather than kvm_dsm_remove_memslot.
- */
-int kvm_dsm_register_memslot_hva(struct kvm *kvm, struct kvm_memory_slot *slot,
-		unsigned long npages)
-{
-	int ret, i;
-	hfn_t base_vfn, start, end;
-	struct kvm_dsm_memslots *slots = NULL, *old_slots = __kvm_hvaslots(kvm);
-	struct kvm_dsm_memory_slot *old_slot;
-
-	if (!kvm->arch.dsm_enabled || slot->id >= KVM_USER_MEM_SLOTS)
-		return 0;
-
-	slots = kvm_kvzalloc(sizeof(struct kvm_dsm_memslots));
-	if (!slots)
-		return -ENOMEM;
-	memcpy(slots, old_slots, sizeof(struct kvm_dsm_memslots));
-
-	base_vfn = slot->userspace_addr >> PAGE_SHIFT;
-	for (i = 0; i < old_slots->used_slots; i++) {
-		if (base_vfn >= old_slots->memslots[i].base_vfn)
-			continue;
-		if (i == 0) {
-			start = base_vfn;
-			end = min(base_vfn + npages, old_slots->memslots[i].base_vfn);
-		} else {
-			old_slot = &old_slots->memslots[i - 1];
-			if (base_vfn + npages <= old_slot->base_vfn + old_slot->npages)
-				continue;
-			start = max(base_vfn, old_slot->base_vfn + old_slot->npages);
-			end = min(base_vfn + npages, old_slots->memslots[i].base_vfn);
-			if (start == end)
-				continue;
-		}
-		ret = insert_hvaslot(slots, i, start, end - start);
-		if (ret < 0)
-			goto out_free;
-	}
-
-	if (old_slots->used_slots == 0) {
-		start = base_vfn;
-		end = base_vfn + npages;
-	} else {
-		old_slot = &old_slots->memslots[old_slots->used_slots - 1];
-		start = max(base_vfn, old_slot->base_vfn + old_slot->npages);
-		end = base_vfn + npages;
-	}
-	if (end > start) {
-		ret = insert_hvaslot(slots, old_slots->used_slots, start, end - start);
-		if (ret < 0)
-			goto out_free;
-	}
-
-	rcu_assign_pointer(kvm->arch.gvm->dsm_hvaslots, slots);
-	synchronize_srcu_expedited(&kvm->srcu);
-	kvfree(old_slots);
-	return 0;
-
-out_free:
-	kvfree(slots);
-	return ret;
-}
-
-/* This should happen before the new memslot is added to kvm_memslots */
-int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
-		int as_id)
-{
-	// printk("kvm-dsm: add memslot %llx-%llx\n", slot->base_gfn,
-			// slot->base_gfn + slot->npages);
-	struct kvm_dsm_memslots *slots;
-	struct kvm_dsm_memory_slot *hvaslot, *new_hvaslot;
-	unsigned long npages;
-	gfn_t gfn, gfn_end, gfn_iter;
-	hfn_t vfn;
-	int ret = 0, i, iter_idx;
-	bool flag;
-
-	if (!kvm->arch.dsm_enabled)
-		return 0;
-
-	gfn_end = slot->base_gfn + slot->npages;
-	slots = __kvm_hvaslots(kvm);
-	for (gfn = slot->base_gfn; gfn < gfn_end; gfn += npages) {
-		flag = false;
-		npages = 1;
-		for (i = 0; i < slots->used_slots; i++) {
-			hvaslot = &slots->memslots[i];
-			iter_idx = 0;
-			while (iter_idx >= 0) {
-				bool is_smm;
-				gfn_iter = __kvm_dsm_vfn_to_gfn(hvaslot, true, hvaslot->base_vfn,
-						&is_smm, &iter_idx,NULL);
-				if (gfn_iter == ~0ULL)
-					break;
-				if (!!is_smm == !!as_id && gfn_iter <= gfn && gfn_iter +
-						hvaslot->npages > gfn) {
-					flag = true;
-					break;
-				}
-			}
-			if (flag)
-				break;
-		}
-		if (!flag)
-			continue;
-		vfn = __gfn_to_vfn_memslot(slot, gfn);
-		new_hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-		if (new_hvaslot == hvaslot)
-			continue;
-		npages = min(gfn_end - gfn, min(hvaslot->npages - (gfn - gfn_iter),
-					new_hvaslot->npages - (vfn - new_hvaslot->base_vfn)));
-		/* Retreive dsm state from backup in case of gfn->vfn mapping changes. */
-		for (i = 0; i < npages; i++) {
-			new_hvaslot->vfn_dsm_state[i + (vfn - new_hvaslot->base_vfn)].state
-				= hvaslot->vfn_dsm_state[i + (gfn - gfn_iter)].state;
-#ifdef IVY_KVM_DSM
-			memcpy(new_hvaslot->vfn_dsm_state[i + (vfn -
-					new_hvaslot->base_vfn)].copyset,
-					hvaslot->vfn_dsm_state[i + (gfn - gfn_iter)].copyset,
-					sizeof(copyset_t));
-#endif
-		}
-		kvm_dsm_rmap_remove(kvm,hvaslot, true, (gfn << 1) | GFN_PRESENT_MASK |
-				(as_id ? GFN_SMM_MASK : 0), hvaslot->base_vfn + (gfn -
-				gfn_iter), npages);
-	}
-
-	for (gfn = slot->base_gfn; gfn < gfn_end; gfn += npages) {
-		vfn = __gfn_to_vfn_memslot(slot, gfn);
-		hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-		/* ignore private memslots, they have no corresponding hvaslots */
-		if (!hvaslot)
-			return 0;
-		npages = min(gfn_end - gfn, hvaslot->base_vfn + hvaslot->npages - vfn);
-		ret = kvm_dsm_rmap_add(kvm,hvaslot, false, (gfn << 1) | GFN_PRESENT_MASK |
-				(as_id ? GFN_SMM_MASK : 0), vfn, npages);
-		if (ret < 0)
-			goto out_free;
-	}
-	return ret;
-
-out_free:
-	gfn_end = gfn;
-	for (gfn = slot->base_gfn; gfn < gfn_end; gfn += npages) {
-		vfn = __gfn_to_vfn_memslot(slot, gfn);
-		hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-		npages = min(gfn_end - gfn, hvaslot->base_vfn + hvaslot->npages - vfn);
-		kvm_dsm_rmap_remove(kvm, hvaslot, false, (gfn << 1) | GFN_PRESENT_MASK |
-				(as_id ? GFN_SMM_MASK : 0), vfn, npages);
-	}
-	return ret;
-}
-
-/* This should happen after the old memslot is marked invalid in kvm_memslots */
-void kvm_dsm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
-{
-	struct kvm_memslots *memslots;
-	struct kvm_memory_slot *memslot;
-	struct kvm_dsm_memory_slot *hvaslot;
-	unsigned long npages;
-	gfn_t gfn, gfn_end;
-	hfn_t vfn;
-	int i,bkt;
-
-	if (!kvm->arch.dsm_enabled)
-		return;
-
-	/*
-	 * The slot passed in is exactly the memory slot marked invalid in the
-	 * current kvm_memslots, so we can find if the slot is in smm space.
-	 *
-	 * XXX: Or maybe we can use KVM_MEMSLOT_INVALID as the indicator of the
-	 * matching memslot, as there should be only one slot that is invalid at a
-	 * given time.
-	 */
-	for (i = 0; i < KVM_ADDRESS_SPACE_NUM; i++) {
-		memslots = __kvm_memslots(kvm, i);
-		kvm_for_each_memslot(memslot, bkt,memslots) {
-			if (memslot == slot)
-				goto out;
-		}
-	}
-out:
-	if (i == KVM_ADDRESS_SPACE_NUM) {
-		return;
-	}
-
-	gfn_end = slot->base_gfn + slot->npages;
-	for (gfn = slot->base_gfn; gfn < gfn_end; gfn += npages) {
-		vfn = __gfn_to_vfn_memslot(slot, gfn);
-		hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-		/* ignore private memslots, they have no corresponding hvaslots */
-		if (!hvaslot)
-			return;
-		npages = min(gfn_end - gfn, hvaslot->base_vfn + hvaslot->npages - vfn);
-		kvm_dsm_rmap_remove(kvm, hvaslot, false, (gfn << 1) | GFN_PRESENT_MASK |
-				(i ? GFN_SMM_MASK : 0), vfn, npages);
-		/* Backup dsm state. */
-		kvm_dsm_rmap_add(kvm,hvaslot, true, (gfn << 1) | GFN_PRESENT_MASK |
-				(i ? GFN_SMM_MASK : 0), vfn, npages);
-	}
-}
-
-/*
  * Should be called inside kvm->srcu or kvm->slots_lock, and paired with
  * kvm_dsm_release_page.
  */
 static int __kvm_dsm_acquire_page(struct kvm *kvm,
-		struct kvm_memory_slot *slot, gfn_t gfn, bool is_smm, bool write, struct kvm_vcpu *vcpu)
+		struct kvm_memory_slot *slot, gfn_t gfn, bool write)
 {
 	struct kvm_dsm_memory_slot *hvaslot;
 	hfn_t vfn;
 	int dsm_access;
-	// printk("__kvm_dsm_acquire_page");
+
 
 	if (!kvm->arch.dsm_enabled)
-		return ACC_ALL;
+		return GVM_ACCESS_WRITE;
 
 	if (WARN_ON(kvm->mm != current->mm)){
-		printk("dsm_acquire_abnormal");
+
 		return -EINVAL;
 	}
 
-	/*
-	 * We should ignore private memslots since they are not really visible
-	 * to guest and thus are not part of guest state that should be
-	 * distributedly shared.
-	 */
-	if (!slot || slot->id >= KVM_USER_MEM_SLOTS ||
-			slot->flags & KVM_MEMSLOT_INVALID)
-	{
-		// printk("ignore private memslots");
-		return ACC_ALL;
-	}
+	if (!gvm_dsm_slot(slot))
+		return GVM_ACCESS_WRITE;
 
 	vfn = __gfn_to_vfn_memslot(slot, gfn);
-
-
-	// gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL);
 	hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-// printk("before dsm_lock, get vfn %llx and hvaslot(dsm_memslot)_base_vfn %llx by gfn %llx and slot_base_gfn %llx slot_user_space %llx", 
-	// vfn,hvaslot->base_vfn,gfn,slot->base_gfn,slot->userspace_addr);
-// 
-// printk("then get vfn_to_gfn: %llx",__kvm_dsm_vfn_to_gfn(hvaslot, false, vfn, NULL, NULL,NULL));
 	if (!hvaslot)
-	{
-		printk("!hvaslot");
-		return ACC_ALL;
-	}
-	// printk("dsm_lock vfn %llx, hvaslot_vfn %llx", vfn, hvaslot->base_vfn);
+		return -EFAULT;
 
 	dsm_lock(kvm, hvaslot, vfn, NULL);
-	// printk("dsm_lock end");
- dsm_access = kvm_dsm_page_fault(kvm, slot, gfn, is_smm, write);
+
+	dsm_access = kvm_dsm_page_fault(kvm, slot, gfn, slot->as_id, write);
 	if (dsm_access < 0) {
-		dsm_unlock(kvm, hvaslot, vfn,NULL);
+		dsm_unlock(kvm, hvaslot, vfn, NULL);
 	}
 	return dsm_access;
 }
@@ -317,22 +93,17 @@ int kvm_dsm_acquire_page(struct kvm *kvm, struct kvm_memory_slot **slot,
 	memslot = gfn_to_memslot(kvm, gfn);
 	if (slot)
 		*slot = memslot;
-	return __kvm_dsm_acquire_page(kvm, memslot, gfn, 0, write, NULL);
+	return __kvm_dsm_acquire_page(kvm, memslot, gfn, write);
 }
 
 int kvm_dsm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 		struct kvm_memory_slot **slot, gfn_t gfn, bool write)
 {
-	// printk("kvm_dsm_vcpu_acquire_page");
-	struct kvm_memory_slot *memslot;
-	memslot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
-	// printk("kvm_dsm_vcpu_acquire_page call kvm_vcpu_gfn_to_memslot end");
+	struct kvm_memory_slot *memslot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+
 	if (slot)
 		*slot = memslot;
-	return __kvm_dsm_acquire_page(vcpu->kvm, memslot,
-			gfn, gvm_in_smm(vcpu), write, vcpu);
-	// return __kvm_dsm_acquire_page(vcpu->kvm, *slot,
-		// gfn, gvm_in_smm(vcpu), write, vcpu);
+	return __kvm_dsm_acquire_page(vcpu->kvm, memslot, gfn, write);
 }
 
 /*
@@ -342,24 +113,23 @@ int kvm_dsm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 void kvm_dsm_release_page(struct kvm *kvm, struct kvm_memory_slot *slot,
 		gfn_t gfn)
 {
-	// printk("kvm_dsm_release_page 321");
+
 	struct kvm_dsm_memory_slot *hvaslot;
 	hfn_t vfn;
 
-	if(WARN_ON(kvm->mm != current->mm))
+	if (WARN_ON(kvm->mm != current->mm))
 		return;
 
-	if (!kvm->arch.dsm_enabled || !slot || slot->id >= KVM_USER_MEM_SLOTS ||
-					slot->flags & KVM_MEMSLOT_INVALID)
+	if (!kvm->arch.dsm_enabled || !gvm_dsm_slot(slot))
 		return;
 
 	vfn = __gfn_to_vfn_memslot(slot, gfn);
 	hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
 	if (!hvaslot)
 		return;
-	// printk("kvm_dsm_release_page 336");
+
 	dsm_unlock_fast_path(hvaslot, vfn, false);
-	dsm_unlock(kvm, hvaslot, vfn,NULL);
+	dsm_unlock(kvm, hvaslot, vfn, NULL);
 }
 
 void kvm_dsm_vcpu_release_page(struct kvm_vcpu *vcpu,
@@ -374,15 +144,15 @@ int kvm_dsm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
 	struct kvm_memslots *memslots;
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
-	int ret = ACC_ALL;
-	printk("dsm_acq");
+	int ret = GVM_ACCESS_WRITE;
+
 
 	memslots = __kvm_memslots(kvm, 0);
 	if (slots)
 		*slots = memslots;
 	for (gfn = gpa >> PAGE_SHIFT; gfn <= gfn_end; gfn++) {
 		slot = __gfn_to_memslot(memslots, gfn);
-		ret = __kvm_dsm_acquire_page(kvm, slot, gfn, 0, write, NULL);
+		ret = __kvm_dsm_acquire_page(kvm, slot, gfn, write);
 		if (ret < 0)
 			goto out_release;
 	}
@@ -402,17 +172,15 @@ int kvm_dsm_vcpu_acquire(struct kvm_vcpu *vcpu, struct kvm_memslots **slots,
 	struct kvm_memslots *memslots;
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
-	int ret = ACC_ALL;
+	int ret = GVM_ACCESS_WRITE;
 
-
-	// printk("vcpu_acquire\n");
 	memslots = kvm_vcpu_memslots(vcpu);
 	if (slots)
 		*slots = memslots;
 	for (gfn = gpa >> PAGE_SHIFT; gfn <= gfn_end; gfn++) {
 		slot = __gfn_to_memslot(memslots, gfn);
 		ret = __kvm_dsm_acquire_page(vcpu->kvm, slot,
-				gfn, gvm_in_smm(vcpu), write, vcpu);
+				gfn, write);
 		if (ret < 0)
 			goto out_release;
 	}
@@ -431,7 +199,7 @@ void kvm_dsm_release(struct kvm *kvm, struct kvm_memslots *slots, gpa_t gpa,
 {
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
-	printk("dsm_release");
+
 	BUG_ON(!slots);
 	for (gfn = gpa >> PAGE_SHIFT; gfn <= gfn_end; gfn++) {
 		slot = __gfn_to_memslot(slots, gfn);
@@ -444,7 +212,7 @@ void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 {
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
-	// printk("vcpu_release\n");
+
 
 	BUG_ON(!slots);
 	for (gfn = gpa >> PAGE_SHIFT; gfn <= gfn_end; gfn++) {
@@ -744,7 +512,7 @@ void kvm_dsm_free(struct kvm *kvm)
 	if (!slots)
 		return;
 
-	for (i = 0; i < KVM_MEM_SLOTS_NUM; i++) {
+	for (i = 0; i < slots->used_slots; i++) {
 		kvfree(slots->memslots[i].vfn_dsm_state);
 		kvm_dsm_free_rmap(kvm,&slots->memslots[i]);
 		kvfree(slots->memslots[i].rmap);
@@ -755,7 +523,7 @@ void kvm_dsm_free(struct kvm *kvm)
 }
 
 int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
-		gfn_t gfn, bool is_smm, int write)
+		gfn_t gfn, u8 as_id, int write)
 {
 	int ret;
 	// printk("kvm_dsm_page_fault");
@@ -770,7 +538,7 @@ int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 #ifdef IVY_KVM_DSM
 	// struct kvm_dsm_memory_slot *slot;
 	// slot = gfn_to_hvaslot(kvm, memslot, gfn);
-	ret = ivy_kvm_dsm_page_fault(kvm, memslot, gfn, is_smm, write);
+	ret = ivy_kvm_dsm_page_fault(kvm, memslot, gfn, as_id, write);
 	// printk("ivy_page_fault_handle: gfn %llx , dsm_access %d,dsm_memslot_base_vfn %llx,memslot_base_gfn %llx\n"
 		// ,gfn,ret,slot->base_vfn,memslot->base_gfn);
 #endif
