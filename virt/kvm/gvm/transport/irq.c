@@ -7,22 +7,22 @@
 #include <linux/net.h>
 #include <linux/tcp.h>
 #include <net/sock.h>
-#include "gvm-irq-rdma.h"
+#include "channel.h"
 #include "irq-link.h"
 #include "gvm-irq.h"
 
-void gvm_irq_fail(struct irq_peer *p)
+static void gvm_irq_fail(struct irq_peer *p)
 {
 	WRITE_ONCE(p->failed, true);
 	complete_all(&p->done);
 	wake_up(&p->wait);
 }
 
-int gvm_irq_enqueue(struct irq_peer *p, struct irq_msg *m)
+static int gvm_irq_enqueue(struct irq_peer *p, struct irq_msg *m)
 {
 	if (READ_ONCE(p->stopping))
 		return -ESHUTDOWN;
-	if ((!p->sock && !p->rdma) || READ_ONCE(p->failed) ||
+	if (READ_ONCE(p->failed) ||
 	    !kfifo_in_spinlocked(&p->queue, m, 1, &p->lock)) {
 		gvm_irq_fail(p);
 		return -EIO;
@@ -31,24 +31,74 @@ int gvm_irq_enqueue(struct irq_peer *p, struct irq_msg *m)
 	return 0;
 }
 
-static int transfer(struct irq_peer *p, struct irq_msg *m, bool tx)
+/* Enqueue only: callers may hold an APIC or VGIC spinlock. */
+int gvm_irq_unicast(struct gvm_irq_router *r, u32 node, struct irq_msg *m)
 {
-	struct kvec v = { .iov_base = m, .iov_len = sizeof(*m) };
+	if (node >= r->nodes || node == r->local)
+		return -EINVAL;
+	return gvm_irq_enqueue(&r->peer[node], m);
+}
 
-	if (p->rdma)
-		return gvm_irq_rdma_transfer(p->rdma, m, sizeof(*m), tx);
+/* Reply on the ordered TX queue without taking the outbound RPC mutex. */
+int gvm_irq_reply(struct irq_peer *p, struct irq_msg *m)
+{
+	return gvm_irq_enqueue(p, m);
+}
 
-	while (v.iov_len) {
-		struct msghdr h = { .msg_flags = MSG_NOSIGNAL };
-		int n = tx ? kernel_sendmsg(p->sock, &h, &v, 1, v.iov_len) :
-			     kernel_recvmsg(p->sock, &h, &v, 1, v.iov_len, 0);
+void gvm_irq_complete(struct irq_peer *p, int status, u64 data)
+{
+	p->reply = data;
+	p->rpc_status = status;
+	complete(&p->done);
+}
 
-		if (n <= 0)
-			return n ? n : -EPIPE;
-		v.iov_base += n;
-		v.iov_len -= n;
+/* One outstanding call per peer. A timeout retires the link, so a late
+ * response can never complete a later call. Copy data before unlocking.
+ */
+int gvm_irq_call(struct gvm_irq_router *r, u32 node, struct irq_msg *m,
+		 unsigned long timeout, u64 *reply)
+{
+	struct irq_peer *p;
+	int ret;
+
+	if (node >= r->nodes || node == r->local || !timeout)
+		return -EINVAL;
+	p = &r->peer[node];
+	mutex_lock(&p->rpc);
+	reinit_completion(&p->done);
+	ret = gvm_irq_enqueue(p, m);
+	if (!ret && !wait_for_completion_timeout(&p->done, timeout)) {
+		gvm_irq_fail(p);
+		ret = -ETIMEDOUT;
 	}
-	return 0;
+	if (!ret)
+		ret = READ_ONCE(p->failed) ? -EIO : p->rpc_status;
+	if (!ret && reply)
+		*reply = p->reply;
+	mutex_unlock(&p->rpc);
+	return ret;
+}
+
+/* A zero timeout is asynchronous. Only acknowledged broadcasts may sleep. */
+int gvm_irq_broadcast(struct gvm_irq_router *r, struct irq_msg *m,
+		      unsigned long timeout)
+{
+	int err = 0;
+	u32 node;
+
+	for (node = 0; node < r->nodes; node++) {
+		int ret;
+
+		if (node == r->local)
+			continue;
+		ret = timeout ? gvm_irq_call(r, node, m, timeout, NULL) :
+				gvm_irq_unicast(r, node, m);
+		if (ret && timeout)
+			return ret;
+		if (!err)
+			err = ret;
+	}
+	return err;
 }
 
 static int irq_worker(void *arg)
@@ -67,7 +117,7 @@ static int irq_worker(void *arg)
 			if (!kfifo_out_spinlocked(&p->queue, &m, 1, &p->lock))
 				continue;
 		}
-		ret = transfer(p, &m, tx);
+		ret = gvm_channel_transfer(&p->channel, &m, sizeof(m), tx);
 		if (ret)
 			break;
 		if (tx) {
@@ -101,10 +151,8 @@ static void release_links(struct gvm_irq_router *r)
 		WRITE_ONCE(p->stopping, true);
 		if (p->tx)
 			gvm_irq_fail(p);
-		if (p->rdma)
-			gvm_irq_rdma_stop(p->rdma);
-		if (p->sock && (p->rx || p->tx))
-			kernel_sock_shutdown(p->sock, SHUT_RDWR);
+		if (p->rx || p->tx)
+			gvm_channel_stop(&p->channel);
 	}
 	for (i = 0; i < DSM_MAX_INSTANCES; i++) {
 		struct irq_peer *p = &r->peer[i];
@@ -117,13 +165,10 @@ static void release_links(struct gvm_irq_router *r)
 			kthread_stop(p->tx);
 			put_task_struct(p->tx);
 		}
-		if (p->sock)
-			sockfd_put(p->sock);
-		if (p->rdma)
-			gvm_irq_rdma_free(p->rdma);
 		if (p->sent || p->received)
 			pr_info("kvm-gvm: IRQ peer=%d transport=%s sent=%llu received=%llu\n",
-				p->id, p->rdma ? "rdma" : "tcp", p->sent, p->received);
+				p->id, p->channel.rdma ? "rdma" : "tcp", p->sent, p->received);
+		gvm_channel_release(&p->channel);
 		if (p->base_updates)
 			pr_info("kvm-gvm: APIC base peer=%d applied=%llu\n",
 				p->id, p->base_updates);
@@ -203,6 +248,8 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 		kfree(ids);
 		return -ENOMEM;
 	}
+	r->nodes = cfg.nodes;
+	r->local = kvm->arch.dsm_id;
 	ret = gvm_irq_build_topology(kvm, r, ids, cfg.cpus, cfg.nodes);
 	if (ret)
 		goto fail;
@@ -217,28 +264,10 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 		init_completion(&p->done);
 		spin_lock_init(&p->lock);
 		init_waitqueue_head(&p->wait);
-		p->sock = sockfd_lookup(fds[i], &ret);
-		if (!p->sock)
+		ret = gvm_channel_open(&p->channel, fds[i], rdma,
+				       kvm->arch.dsm_id < i, sizeof(struct irq_msg));
+		if (ret)
 			goto fail;
-		ret = -EINVAL;
-		if (p->sock->type != SOCK_STREAM || !p->sock->sk ||
-		    p->sock->sk->sk_family != AF_INET ||
-		    p->sock->sk->sk_protocol != IPPROTO_TCP ||
-		    READ_ONCE(p->sock->sk->sk_state) != TCP_ESTABLISHED)
-			goto fail;
-		if (rdma) {
-			struct gvm_irq_rdma *link;
-
-			link = gvm_irq_rdma_open(p->sock, kvm->arch.dsm_id < i,
-						 sizeof(struct irq_msg));
-			if (IS_ERR(link)) {
-				ret = PTR_ERR(link);
-				goto fail;
-			}
-			p->rdma = link;
-			sockfd_put(p->sock);
-			p->sock = NULL;
-		}
 		ret = kfifo_alloc(&p->queue, 4096, GFP_KERNEL);
 		if (ret)
 			goto fail;

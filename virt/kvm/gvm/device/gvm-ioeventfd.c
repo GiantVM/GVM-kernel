@@ -8,7 +8,7 @@
 #include <net/sock.h>
 #include <kvm/iodev.h>
 #include "gvm-ioeventfd.h"
-#include "gvm-irq-rdma.h"
+#include "channel.h"
 
 #define ROUTES 4096
 #define MATCH KVM_IOEVENTFD_FLAG_DATAMATCH
@@ -38,8 +38,7 @@ struct local_route {
 
 struct notify_peer {
 	struct kvm *kvm;
-	struct socket *sock;
-	struct gvm_irq_rdma *rdma;
+	struct gvm_channel channel;
 	struct task_struct *tx, *rx;
 	int id;
 	bool stopping, failed;
@@ -256,25 +255,6 @@ static int receive(struct notify_peer *p, struct notice *m)
 	}
 }
 
-static int transfer(struct notify_peer *p, struct notice *m, bool tx)
-{
-	struct kvec v = { .iov_base = m, .iov_len = sizeof(*m) };
-
-	if (p->rdma)
-		return gvm_irq_rdma_transfer(p->rdma, m, sizeof(*m), tx);
-	while (v.iov_len) {
-		struct msghdr h = { .msg_flags = MSG_NOSIGNAL };
-		int n = tx ? kernel_sendmsg(p->sock, &h, &v, 1, v.iov_len) :
-			     kernel_recvmsg(p->sock, &h, &v, 1, v.iov_len, 0);
-
-		if (n <= 0)
-			return n ? n : -EPIPE;
-		v.iov_base += n;
-		v.iov_len -= n;
-	}
-	return 0;
-}
-
 static int worker(void *arg)
 {
 	struct notify_peer *p = arg;
@@ -300,7 +280,7 @@ static int worker(void *arg)
 			}
 			spin_unlock(&p->lock);
 		}
-		ret = transfer(p, &m, tx);
+		ret = gvm_channel_transfer(&p->channel, &m, sizeof(m), tx);
 		if (ret)
 			break;
 		if (!tx) {
@@ -433,10 +413,8 @@ static void stop_peers(struct gvm_notify *n)
 		if (!p)
 			continue;
 		WRITE_ONCE(p->stopping, true);
-		if (p->rdma)
-			gvm_irq_rdma_stop(p->rdma);
-		if (p->sock && (p->rx || p->tx))
-			kernel_sock_shutdown(p->sock, SHUT_RDWR);
+		if (p->rx || p->tx)
+			gvm_channel_stop(&p->channel);
 	}
 	for (i = 0; i < DSM_MAX_INSTANCES; i++) {
 		struct notify_peer *p = n->peer[i];
@@ -451,13 +429,10 @@ static void stop_peers(struct gvm_notify *n)
 			kthread_stop(p->tx);
 			put_task_struct(p->tx);
 		}
-		if (p->sock)
-			sockfd_put(p->sock);
-		if (p->rdma)
-			gvm_irq_rdma_free(p->rdma);
 		pr_info("kvm-gvm: notify peer=%d transport=%s added=%llu removed=%llu sent=%llu received=%llu packets=%llu\n",
-			i, p->rdma ? "rdma" : "tcp", p->added, p->removed,
+			i, p->channel.rdma ? "rdma" : "tcp", p->added, p->removed,
 			p->sent, p->received, p->packets);
+		gvm_channel_release(&p->channel);
 	}
 }
 
@@ -536,28 +511,11 @@ int gvm_notify_attach(struct kvm *kvm, void __user *arg)
 		init_completion(&p->ack);
 		init_waitqueue_head(&p->wait);
 		spin_lock_init(&p->lock);
-		p->sock = sockfd_lookup(fds[i], &ret);
-		if (!p->sock)
+		ret = gvm_channel_open(&p->channel, fds[i],
+				       kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_RDMA,
+				       kvm->arch.dsm_id < i, sizeof(struct notice));
+		if (ret)
 			goto fail;
-		ret = -EINVAL;
-		if (p->sock->type != SOCK_STREAM || !p->sock->sk ||
-		    p->sock->sk->sk_family != AF_INET ||
-		    p->sock->sk->sk_protocol != IPPROTO_TCP ||
-		    READ_ONCE(p->sock->sk->sk_state) != TCP_ESTABLISHED)
-			goto fail;
-		if (kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_RDMA) {
-			struct gvm_irq_rdma *link;
-
-			link = gvm_irq_rdma_open(p->sock, kvm->arch.dsm_id < i,
-						 sizeof(struct notice));
-			if (IS_ERR(link)) {
-				ret = PTR_ERR(link);
-				goto fail;
-			}
-			p->rdma = link;
-			sockfd_put(p->sock);
-			p->sock = NULL;
-		}
 		ret = make_worker(p, true);
 		if (!ret)
 			ret = make_worker(p, false);

@@ -62,8 +62,7 @@ int gvm_irq_receive(struct irq_peer *p, struct irq_msg *m)
 	if (m->reply) {
 		if (!needs_reply(e->kind))
 			return -EINVAL;
-		p->io_result = m->status;
-		complete(&p->done);
+		gvm_irq_complete(p, m->status, 0);
 		return 0;
 	}
 	if (e->kind != KVM_GVM_ARM_SPI &&
@@ -76,46 +75,17 @@ int gvm_irq_receive(struct irq_peer *p, struct irq_msg *m)
 		return ret;
 	m->reply = 1;
 	m->status = ret;
-	return gvm_irq_enqueue(p, m);
-}
-
-static int gic_call(struct irq_peer *p, struct irq_msg *m)
-{
-	int ret;
-
-	mutex_lock(&p->rpc);
-	reinit_completion(&p->done);
-	ret = gvm_irq_enqueue(p, m);
-	if (!ret && !wait_for_completion_timeout(&p->done, 30 * HZ)) {
-		gvm_irq_fail(p);
-		ret = -ETIMEDOUT;
-	}
-	if (!ret)
-		ret = READ_ONCE(p->failed) ? -EIO : p->io_result;
-	mutex_unlock(&p->rpc);
-	return ret;
+	return gvm_irq_reply(p, m);
 }
 
 int gvm_arm_send(struct kvm *kvm, const struct kvm_gvm_arm_event *event)
 {
 	struct gvm_irq_router *r = smp_load_acquire(&kvm->arch.gvm_irqs);
 	struct irq_msg m = { .event = *event };
-	unsigned int i;
-	int ret;
+	unsigned long timeout = needs_reply(event->kind) ? 30 * HZ : 0;
 
-	if (event->kind == KVM_GVM_ARM_CPU_ON &&
-	    gvm_irq_owner(r, event->target) >= DSM_MAX_INSTANCES)
-		return -EINVAL;
-	for (i = 0; i < kvm->arch.gvm->cluster_iplist_len; i++) {
-		if (i == kvm->arch.dsm_id)
-			continue;
-		if (event->kind == KVM_GVM_ARM_CPU_ON &&
-		    i != gvm_irq_owner(r, event->target))
-			continue;
-		ret = needs_reply(event->kind) ? gic_call(&r->peer[i], &m) :
-						 gvm_irq_enqueue(&r->peer[i], &m);
-		if (ret)
-			return ret;
-	}
-	return 0;
+	if (event->kind == KVM_GVM_ARM_CPU_ON)
+		return gvm_irq_call(r, gvm_irq_owner(r, event->target),
+				    &m, timeout, NULL);
+	return gvm_irq_broadcast(r, &m, timeout);
 }

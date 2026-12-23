@@ -11,7 +11,6 @@
 #include "lapic.h"
 #include "ioapic.h"
 #include "gvm-irq.h"
-#include "gvm-irq-rdma.h"
 
 #include "irq-link.h"
 
@@ -34,13 +33,9 @@ static bool routing_reg(u64 reg)
 static void replicate_apic(struct kvm_vcpu *v, struct irq_msg *m)
 {
 	struct gvm_irq_router *r = smp_load_acquire(&v->kvm->arch.gvm_irqs);
-	int i;
 
-	if (!r || gvm_irq_remote(v))
-		return;
-	for (i = 0; i < v->kvm->arch.gvm->cluster_iplist_len; i++)
-		if (i != v->kvm->arch.dsm_id)
-			gvm_irq_enqueue(&r->peer[i], m);
+	if (r && !gvm_irq_remote(v))
+		gvm_irq_broadcast(r, m, 0);
 }
 
 void gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val)
@@ -104,8 +99,8 @@ int gvm_irq_send(struct kvm_vcpu *v, const struct kvm_lapic_irq *irq,
 	u8 owner = gvm_irq_owner(r, m.id);
 
 	/* KVM_HC_KICK_CPU uses APIC_DM_REMRD for PV unhalt. */
-	if (owner >= DSM_MAX_INSTANCES || m.mode == APIC_DM_EXTINT ||
-	    gvm_irq_enqueue(&r->peer[owner], &m))
+	if (m.mode == APIC_DM_EXTINT ||
+	    gvm_irq_unicast(r, owner, &m))
 		return 0;
 	if (map) {
 		__set_bit(m.id, map->map);
@@ -125,7 +120,7 @@ bool gvm_irq_eoi(struct kvm_vcpu *v, int vector, bool level)
 	    !test_and_clear_bit(vector, r->arch.eoi[v->vcpu_idx]))
 		return false;
 	m.trigger = level;
-	gvm_irq_enqueue(&r->peer[0], &m);
+	gvm_irq_unicast(r, 0, &m);
 	return true;
 }
 
@@ -148,30 +143,19 @@ static int chip_io(struct kvm_vcpu *v, enum kvm_bus bus, gpa_t a, int n,
 	struct gvm_irq_router *r = smp_load_acquire(&v->kvm->arch.gvm_irqs);
 	struct irq_msg m = { .type = write ? IO_WRITE : IO_READ, .addr = a,
 			     .len = n, .bus = bus, .id = v->vcpu_id };
-	struct irq_peer *p;
+	u64 reply;
 	int ret;
 
 	if (!r || !v->kvm->arch.dsm_id || !ioapic_in_kernel(v->kvm) ||
 	    !chip_access(bus, a, n))
 		return write ? kvm_io_bus_write(v, bus, a, n, val) :
 			       kvm_io_bus_read(v, bus, a, n, val);
-	p = &r->peer[0];
 	if (write)
 		memcpy(&m.data, val, n);
-	mutex_lock(&p->rpc);
-	reinit_completion(&p->done);
-	ret = gvm_irq_enqueue(p, &m);
-	if (!ret && (!wait_for_completion_timeout(&p->done, 5 * HZ) ||
-		     READ_ONCE(p->failed))) {
-		gvm_irq_fail(p);
-		ret = -EIO;
-	}
-	if (!ret)
-		ret = p->io_result;
+	ret = gvm_irq_call(r, 0, &m, 5 * HZ, &reply);
 	if (!ret && !write)
-		memcpy(val, &p->reply, n);
-	mutex_unlock(&p->rpc);
-	return ret;
+		memcpy(val, &reply, n);
+	return ret == -ETIMEDOUT ? -EIO : ret;
 }
 
 int gvm_irq_bus_read(struct kvm_vcpu *v, enum kvm_bus bus, gpa_t a,
@@ -224,9 +208,7 @@ static int receive_irq(struct irq_peer *p, struct irq_msg *m)
 	if (!ioapic_in_kernel(kvm))
 		return -EINVAL;
 	if (m->type == IO_REPLY && !p->id && owner == kvm->arch.dsm_id) {
-		p->reply = m->data;
-		p->io_result = m->level ? -EOPNOTSUPP : 0;
-		complete(&p->done);
+		gvm_irq_complete(p, m->level ? -EOPNOTSUPP : 0, m->data);
 		return 0;
 	}
 	if (kvm->arch.dsm_id || owner != p->id)
@@ -246,7 +228,7 @@ static int receive_irq(struct irq_peer *p, struct irq_msg *m)
 		return -EINVAL;
 	m->level = !!ret;
 	m->type = IO_REPLY;
-	return gvm_irq_enqueue(p, m);
+	return gvm_irq_reply(p, m);
 }
 
 int gvm_irq_receive(struct irq_peer *p, struct irq_msg *m)

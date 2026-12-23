@@ -36,29 +36,19 @@
 #include "gvm-types.h"
 
 #include "ktcp.h"
+#include "channel.h"
 #include "dsm-util.h"
-
-/*
- * vCPU kicks are not cancellation.  Abandoning an in-flight TCP frame on an
- * ordinary QEMU wakeup signal loses stream alignment and the DSM transaction.
- * Match the RDMA backend: only fatal signals or worker shutdown may cancel.
- */
-static bool ktcp_stopping(void)
-{
-	return fatal_signal_pending(current) ||
-		   ((current->flags & PF_KTHREAD) && kthread_should_stop());
-}
 
 static int ktcp_lock_cancellable(struct mutex *lock)
 {
 	if (!(current->flags & PF_KTHREAD))
 		return mutex_lock_killable(lock);
 	while (!mutex_trylock(lock)) {
-		if (ktcp_stopping())
+		if (gvm_transport_stopping())
 			return -ERESTARTSYS;
 		usleep_range(50, 100);
 	}
-	if (ktcp_stopping()) {
+	if (gvm_transport_stopping()) {
 		mutex_unlock(lock);
 		return -ERESTARTSYS;
 	}
@@ -101,54 +91,6 @@ static void ktcp_fail(struct ktcp_cb *cb, int error)
 #define KTCP_COMPACT BIT_ULL(63)
 #define KTCP_BUFFER_SIZE (sizeof(struct ktcp_hdr) + PAGE_SIZE)
 
-static int __ktcp_send(struct socket *sock, const char *buffer, size_t length,
-		unsigned long flags)
-{
-	struct kvec vec;
-	int len, written = 0, left = length;
-	int ret;
-	// printk("gvmdebug %s(%s:%d): with header length: %llu buffer content: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-	// 	__func__, __FILE__, __LINE__, (u64)length,
-	// 	buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7]);
-	struct msghdr msg = {
-		.msg_name    = 0,
-		.msg_namelen = 0,
-		.msg_control = NULL,
-		.msg_controllen = 0,
-		.msg_flags   = flags | MSG_DONTWAIT,
-	};
-
-repeat_send:
-	if (ktcp_stopping())
-		return -ERESTARTSYS;
-	vec.iov_len = left;
-	vec.iov_base = (char *)buffer + written;
-
-	len = kernel_sendmsg(sock, &msg, &vec, 1, left);
-	if (len == -EAGAIN && !ktcp_stopping()) {
-		usleep_range(50, 100);
-		goto repeat_send;
-	}
-	if (len > 0) {
-		written += len;
-		left -= len;
-		if (left != 0) {
-			goto repeat_send;
-		}
-	}
-
-	ret = written == length ? written : (len < 0 ? len : -EPIPE);
-	// if (ret > 0 && ret != length) {
-	// 	printk("gvmdebug ktcp_send send %d bytes which expected_size=%lu bytes", ret, length);
-	// }
-
-	// if (ret < 0) {
-	// 	printk(KERN_ERR "gvmdebug ktcp_send %d", ret);
-	// }
-	// printk("gvmdebug ktcp_send send %d bytes which expected_size=%lu bytes", ret, length);
-	return ret;
-}
-
 int ktcp_send(struct ktcp_cb *cb, const char *buffer, size_t length,
 		unsigned long flags, const tx_add_t *tx_add)
 {
@@ -179,7 +121,7 @@ int ktcp_send(struct ktcp_cb *cb, const char *buffer, size_t length,
 	}
 	memcpy(local_buffer, &hdr, sizeof(hdr));
 	memcpy(local_buffer + sizeof(hdr), buffer, length);
-	ret = __ktcp_send(cb->socket, local_buffer, wire, flags | MSG_NOSIGNAL);
+	ret = gvm_tcp_exact(cb->socket, local_buffer, wire, true, flags, GVM_TCP_DSM, 0);
 	if (ret < 0)
 		ktcp_fail(cb, ret);
 
@@ -235,58 +177,6 @@ static int build_ktcp_recv_output(ktcp_msg_t msg, char *buffer, size_t capacity,
 	return real_length;
 }
 
-static int __ktcp_receive(struct socket *sock, char *buffer, size_t expected_size,
-		unsigned long flags)
-{
-	struct kvec vec;
-	int ret;
-	int len = 0;
-	
-	struct msghdr msg = {
-		.msg_name    = 0,
-		.msg_namelen = 0,
-		.msg_control = NULL,
-		.msg_controllen = 0,
-		.msg_flags   = flags | MSG_DONTWAIT,
-	};
-
-	if (expected_size == 0) {
-		return 0;
-	}
-
-read_again:
-	if (ktcp_stopping())
-		return -ERESTARTSYS;
-	vec.iov_len = expected_size - len;
-	vec.iov_base = buffer + len;
-	ret = kernel_recvmsg(sock, &msg, &vec, 1, expected_size - len, flags | MSG_DONTWAIT);
-
-	if (!ret)
-		return len ? -EPROTO : -ENODATA;
-
-	// Non-blocking on the first try
-	if (len == 0 && (flags & SOCK_NONBLOCK) &&
-			(ret == -EWOULDBLOCK || ret == -EAGAIN)) {
-		return ret;
-	}
-
-	if (ret == -EAGAIN && !ktcp_stopping()) {
-		usleep_range(50, 100);
-		goto read_again;
-	}
-	else if (ret < 0) {
-		printk(KERN_ERR "kernel_recvmsg %d\n", ret);
-		return ret;
-	}
-	len += ret;
-	if (len != expected_size) {
-		// printk(KERN_WARNING "gvmdebug ktcp_receive receive %d bytes which expected_size=%lu bytes, read again", len, expected_size);
-		goto read_again;
-	}
-
-	return len;
-}
-
 int ktcp_receive(struct ktcp_cb *cb, char *buffer, size_t capacity,
 		unsigned long flags,
 		tx_add_t *tx_add)
@@ -307,7 +197,7 @@ repoll:
 	ret = READ_ONCE(cb->failed);
 	if (ret)
 		goto out;
-	if (ktcp_stopping()) {
+	if (gvm_transport_stopping()) {
 		ret = -ERESTARTSYS;
 		goto out;
 	}
@@ -316,10 +206,10 @@ repoll:
 		mutex_unlock(&cb->rlock);
 		return ret;
 	}
-	ret = __ktcp_receive(cb->socket, (char *)&hdr, sizeof(hdr),
-			     flags | SOCK_NONBLOCK);
+	ret = gvm_tcp_exact(cb->socket, &hdr, sizeof(hdr), false,
+			    flags | SOCK_NONBLOCK, GVM_TCP_DSM, 0);
 	if (ret == -EAGAIN) {
-		if (ktcp_stopping()) {
+		if (gvm_transport_stopping()) {
 			ret = -ERESTARTSYS;
 			goto out;
 		}
@@ -350,8 +240,9 @@ repoll:
 		goto out;
 	}
 	memcpy(local_buffer, &hdr, sizeof(hdr));
-	ret = __ktcp_receive(cb->socket, local_buffer + sizeof(hdr), payload, 0);
-	if (ret != payload) {
+	ret = gvm_tcp_exact(cb->socket, local_buffer + sizeof(hdr), payload, false,
+			    0, GVM_TCP_DSM, 0);
+	if (ret) {
 		kvfree(local_buffer);
 		ret = -EPROTO;
 		goto out;
@@ -360,7 +251,7 @@ repoll:
 	msg.txid = hdr.tx_add.txid;
 	if (hdr.tx_add.txid != tx_add->txid && tx_add->txid != 0xFF){
 		while(!insert_into_recv_buf(cb, msg)){
-			if (ktcp_stopping()) {
+			if (gvm_transport_stopping()) {
 				kvfree(local_buffer);
 				ret = -ERESTARTSYS;
 				goto out;

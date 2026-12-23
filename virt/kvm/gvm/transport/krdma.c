@@ -24,6 +24,8 @@
 #include "gvm-types.h"
 
 #include "krdma.h"
+#include "gvm-rdma.h"
+#include "channel.h"
 
 static bool dbg = 0;
 #define pgprintk(x...) do { if (dbg) printk(x); } while (0)
@@ -131,19 +133,10 @@ int krdma_create_cb(struct krdma_cb **cbp, enum krdma_role role)
 	return 0;
 }
 
-/* Ordinary vCPU kicks are not cancellation. There is no new deadline for
- * a healthy transfer, including a slow initialization. Only explicit
- * thread shutdown or a fatal userspace signal cancels it. */
-static bool krdma_cancelled(void)
-{
-	return fatal_signal_pending(current) ||
-		((current->flags & PF_KTHREAD) && kthread_should_stop());
-}
-
 static int krdma_wait_cm(struct krdma_cb *cb)
 {
 	for (;;) {
-		if (krdma_cancelled())
+		if (gvm_transport_stopping())
 			return -ERESTARTSYS;
 		if (wait_for_completion_timeout(&cb->cm_done,
 					       msecs_to_jiffies(100)))
@@ -325,14 +318,65 @@ int krdma_free_buffers(struct krdma_cb *cb)
 
 static int krdma_post_recv(struct krdma_cb *cb);
 
+/* Clear every handle so a failed active connection can retry on this cb. */
+static void krdma_release_resources(struct krdma_cb *cb)
+{
+	/* Posted buffers remain owned by the HCA until QP destruction. */
+	if (cb->qp)
+		rdma_destroy_qp(cb->cm_id);
+	if (!IS_ERR_OR_NULL(cb->recv_cq))
+		ib_free_cq(cb->recv_cq);
+	if (!IS_ERR_OR_NULL(cb->send_cq))
+		ib_free_cq(cb->send_cq);
+	if (!IS_ERR_OR_NULL(cb->pd)) {
+		krdma_free_buffers(cb);
+		ib_dealloc_pd(cb->pd);
+	}
+	cb->qp = NULL;
+	cb->recv_cq = NULL;
+	cb->send_cq = NULL;
+	cb->pd = NULL;
+}
+
+static int krdma_prepare(struct krdma_cb *cb)
+{
+	struct ib_device *dev = cb->cm_id->device;
+	int ret;
+
+	cb->pd = ib_alloc_pd(dev, 0);
+	if (IS_ERR(cb->pd))
+		return PTR_ERR(cb->pd);
+	cb->send_cq = ib_alloc_cq_any(dev, cb, RDMA_CQ_QUEUE_DEPTH, IB_POLL_SOFTIRQ);
+	if (IS_ERR(cb->send_cq))
+		return PTR_ERR(cb->send_cq);
+	/* The initiator polls for its txid. The responder dispatches requests. */
+	cb->recv_cq = ib_alloc_cq_any(dev, cb, RDMA_CQ_QUEUE_DEPTH,
+				      cb->role == KRDMA_ACCEPT_CONN ?
+				      IB_POLL_SOFTIRQ : IB_POLL_DIRECT);
+	if (IS_ERR(cb->recv_cq))
+		return PTR_ERR(cb->recv_cq);
+	ret = gvm_create_rc_qp(cb->cm_id, cb->pd, cb->send_cq, cb->recv_cq,
+			       RDMA_SEND_QUEUE_DEPTH, RDMA_RECV_QUEUE_DEPTH);
+	if (ret)
+		return ret;
+	cb->qp = cb->cm_id->qp;
+	ret = krdma_setup_buffers(cb);
+	if (ret)
+		return ret;
+	ret = krdma_post_recv(cb);
+	if (ret)
+		return ret;
+	/* Advertise 640 us instead of the CM default of 655.36 ms. */
+	return rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+}
+
 static int krdma_connect_single(const char *host, const char *port,
 		struct krdma_cb *cb)
 {
 	int ret;
 	struct sockaddr_in addr;
 	long portdec;
-	struct ib_qp_init_attr qp_init_attr;
-	struct rdma_conn_param conn_param;
+	struct rdma_conn_param conn_param = { .retry_count = 7, .rnr_retry_count = 7 };
 
 	if (host == NULL || port == NULL || cb == NULL)
 		return -EINVAL;
@@ -390,89 +434,7 @@ static int krdma_connect_single(const char *host, const char *port,
 	}
 	pgprintk("rdma_resolve_route succeed, cm_id %p\n", cb->cm_id);
 
-	/* Create Protection Domain. */
-	cb->pd = ib_alloc_pd(cb->cm_id->device, 0);
-	if (IS_ERR(cb->pd)) {
-		ret = PTR_ERR(cb->pd);
-		printk(KERN_ERR "ib_alloc_pd failed\n");
-		goto free_cm_id;
-	}
-	pgprintk("ib_alloc_pd succeed, cm_id %p\n", cb->cm_id);
-
-	/* Create send Completion Queue. */
-	cb->send_cq = ib_alloc_cq_any(cb->cm_id->device, cb, RDMA_CQ_QUEUE_DEPTH,
-				      IB_POLL_SOFTIRQ);
-	if (IS_ERR(cb->send_cq)) {
-		ret = PTR_ERR(cb->send_cq);
-		printk(KERN_ERR "ib_alloc_cq_any failed, ret%d\n", ret);
-		goto free_pd;
-	}
-
-	/* Create recv Completion Queue. */
-	cb->recv_cq = ib_alloc_cq_any(cb->cm_id->device, cb, RDMA_CQ_QUEUE_DEPTH,
-				      IB_POLL_DIRECT);
-	if (IS_ERR(cb->recv_cq)) {
-		ret = PTR_ERR(cb->recv_cq);
-		printk(KERN_ERR "ib_alloc_cq_any failed, ret%d\n", ret);
-		goto free_send_cq;
-	}
-
-	pgprintk("ib_alloc_cq_any succeed, cm_id %p\n", cb->cm_id);
-
-	/* Create Queue Pair. */
-	memset(&qp_init_attr, 0, sizeof(qp_init_attr));
-	qp_init_attr.cap.max_send_wr = RDMA_SEND_QUEUE_DEPTH;
-	qp_init_attr.cap.max_recv_wr = RDMA_RECV_QUEUE_DEPTH;
-	qp_init_attr.cap.max_recv_sge = 1;
-	qp_init_attr.cap.max_send_sge = 1;
-	/* Mlx doesn't support inline sends for kernel QPs (yet) */
-	qp_init_attr.cap.max_inline_data = 0;
-	qp_init_attr.qp_type = IB_QPT_RC;
-	qp_init_attr.send_cq = cb->send_cq;
-	qp_init_attr.recv_cq = cb->recv_cq;
-	qp_init_attr.sq_sig_type = IB_SIGNAL_REQ_WR;
-	ret = rdma_create_qp(cb->cm_id, cb->pd, &qp_init_attr);
-	if (ret) {
-		printk(KERN_ERR "rdma_create_qp failed, ret %d\n", ret);
-		goto free_recv_cq;
-	}
-	cb->qp = cb->cm_id->qp;
-	pgprintk("ib_create_qp succeed, cm_id %p\n", cb->cm_id);
-
-	/* Setup buffers. */
-	ret = krdma_setup_buffers(cb);
-	if (ret) {
-		printk(KERN_ERR "krdma_setup_buffers failed, ret %d\n", ret);
-		goto free_buffers;
-	}
-
-	ret = krdma_post_recv(cb);
-	if (ret) {
-		printk(KERN_ERR "krdma_post_recv failed, ret %d\n", ret);
-		goto free_buffers;
-	}
-
-	/* Connect to remote. */
-	memset(&conn_param, 0, sizeof(conn_param));
-	/*
-	 * The maximum number of times that a data transfer operation
-	 * should be retried on the connection when an error occurs. This setting controls
-	 * the number of times to retry send, RDMA, and atomic operations when timeouts
-	 * occur.
-	 */
-	conn_param.retry_count = 7;
-	/*
-	 * The maximum number of times that a send operation from the
-	 * remote peer should be retried on a connection after receiving a receiver not
-	 * ready (RNR) error.
-	 */
-	conn_param.rnr_retry_count = 7;
-
-	/* CM defaults to code 0 (655.36 ms), not a zero-delay RNR retry.
-	 * DSM bursts can briefly exhaust receive credits; advertise 640 us
-	 * instead while retaining reliable delivery and infinite RNR retries.
-	 */
-	ret = rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+	ret = krdma_prepare(cb);
 	if (ret)
 		goto free_buffers;
 
@@ -498,15 +460,7 @@ static int krdma_connect_single(const char *host, const char *port,
 	return 0;
 
 free_buffers:
-	/* Posted receive buffers remain HCA-owned until QP destruction. */
-	rdma_destroy_qp(cb->cm_id);
-free_recv_cq:
-	ib_free_cq(cb->recv_cq);
-free_send_cq:
-	ib_free_cq(cb->send_cq);
-	krdma_free_buffers(cb);
-free_pd:
-	ib_dealloc_pd(cb->pd);
+	krdma_release_resources(cb);
 free_cm_id:
 	rdma_destroy_id(cb->cm_id);
 	cb->cm_id = NULL;
@@ -617,8 +571,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 		unsigned long flag)
 {
 	int ret = 0;
-	struct ib_qp_init_attr qp_init_attr;
-	struct rdma_conn_param conn_param;
+	struct rdma_conn_param conn_param = { .retry_count = 7, .rnr_retry_count = 7 };
 	struct krdma_cb *cb;
 
 	if (listen_cb == NULL) {
@@ -648,76 +601,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 
 	printk("get connection, cm_id %p\n", cb->cm_id);
 
-	/* Create Protection Domain. */
-	cb->pd = ib_alloc_pd(cb->cm_id->device, 0);
-	if (IS_ERR(cb->pd)) {
-		ret = PTR_ERR(cb->pd);
-		goto free_conn_cm_id;
-	}
-	printk("ib_alloc_pd succeed, cm_id %p\n", cb->cm_id);
-
-	/* Create send Completion Queue. */
-	cb->send_cq = ib_alloc_cq_any(cb->cm_id->device, cb, RDMA_CQ_QUEUE_DEPTH,
-				      IB_POLL_SOFTIRQ);
-	if (IS_ERR(cb->send_cq)) {
-		ret = PTR_ERR(cb->send_cq);
-		printk(KERN_ERR "ib_alloc_cq_any failed, ret%d\n", ret);
-		goto free_pd;
-	}
-
-	/* Create recv Completion Queue. */
-	cb->recv_cq = ib_alloc_cq_any(cb->cm_id->device, cb, RDMA_CQ_QUEUE_DEPTH,
-				      IB_POLL_SOFTIRQ);
-	if (IS_ERR(cb->recv_cq)) {
-		ret = PTR_ERR(cb->recv_cq);
-		printk(KERN_ERR "ib_alloc_cq_any failed, ret%d\n", ret);
-		goto free_send_cq;
-	}
-
-	printk("ib_alloc_cq_any succeed, cm_id %p\n", cb->cm_id);
-
-	/* Create Queue Pair. */
-	memset(&qp_init_attr, 0, sizeof(qp_init_attr));
-	qp_init_attr.cap.max_send_wr = RDMA_SEND_QUEUE_DEPTH;
-	qp_init_attr.cap.max_recv_wr = RDMA_RECV_QUEUE_DEPTH;
-	qp_init_attr.cap.max_recv_sge = 1;
-	qp_init_attr.cap.max_send_sge = 1;
-	/* Mlx doesn't support inline sends for kernel QPs (yet) */
-	qp_init_attr.cap.max_inline_data = 0;
-	qp_init_attr.qp_type = IB_QPT_RC;
-	qp_init_attr.send_cq = cb->send_cq;
-	qp_init_attr.recv_cq = cb->recv_cq;
-	qp_init_attr.sq_sig_type = IB_SIGNAL_REQ_WR;
-	ret = rdma_create_qp(cb->cm_id, cb->pd, &qp_init_attr);
-	if (ret) {
-		printk(KERN_ERR "rdma_create_qp failed, ret %d\n", ret);
-		goto free_recv_cq;
-	}
-	cb->qp = cb->cm_id->qp;
-	printk("ib_create_qp succeed, cm_id %p\n", cb->cm_id);
-
-	/* Setup buffers. */
-	ret = krdma_setup_buffers(cb);
-	if (ret) {
-		printk(KERN_ERR "krdma_setup_buffers failed, ret %d\n", ret);
-		goto free_buffers;
-	}
-
-	ret = krdma_post_recv(cb);
-	if (ret) {
-		printk(KERN_ERR "krdma_post_recv failed, ret %d\n", ret);
-		goto free_buffers;
-	}
-
-	/* Accept */
-	memset(&conn_param, 0, sizeof conn_param);
-	conn_param.retry_count = conn_param.rnr_retry_count = 7;
-
-	/* CM defaults to code 0 (655.36 ms), not a zero-delay RNR retry.
-	 * DSM bursts can briefly exhaust receive credits; advertise 640 us
-	 * instead while retaining reliable delivery and infinite RNR retries.
-	 */
-	ret = rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+	ret = krdma_prepare(cb);
 	if (ret)
 		goto free_buffers;
 
@@ -746,16 +630,7 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	return 0;
 
 free_buffers:
-	/* Posted receive buffers remain HCA-owned until QP destruction. */
-	rdma_destroy_qp(cb->cm_id);
-free_recv_cq:
-	ib_free_cq(cb->recv_cq);
-free_send_cq:
-	ib_free_cq(cb->send_cq);
-	krdma_free_buffers(cb);
-free_pd:
-	ib_dealloc_pd(cb->pd);
-free_conn_cm_id:
+	krdma_release_resources(cb);
 	rdma_destroy_id(cb->cm_id);
 	cb->cm_id = NULL;
 exit:
@@ -774,18 +649,7 @@ int krdma_release(struct krdma_cb *cb)
 		return -EINVAL;
 
 	rdma_disconnect(cb->cm_id);
-	if (cb->cm_id->qp)
-		rdma_destroy_qp(cb->cm_id);
-
-	if (cb->send_cq)
-		ib_free_cq(cb->send_cq);
-	if (cb->recv_cq)
-		ib_free_cq(cb->recv_cq);
-	krdma_free_buffers(cb);
-
-	if (cb->pd)
-		ib_dealloc_pd(cb->pd);
-
+	krdma_release_resources(cb);
 	rdma_destroy_id(cb->cm_id);
 	cb->cm_id = NULL;
 
@@ -892,7 +756,7 @@ static krdma_recv_trans_t *krdma_take_rx(struct krdma_cb *cb, u16 id)
 
 static bool krdma_stopped(struct krdma_cb *cb)
 {
-	return READ_ONCE(cb->error) || krdma_cancelled();
+	return READ_ONCE(cb->error) || gvm_transport_stopping();
 }
 
 /* Accepted QPs receive unsolicited requests through softirq completions.
