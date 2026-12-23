@@ -1296,11 +1296,6 @@ bool kvm_irq_delivery_to_apic_fast(struct kvm *kvm, struct kvm_lapic *src,
 	return ret;
 }
 
-static bool gvm_local_ipi = true;
-module_param(gvm_local_ipi, bool, 0644);
-MODULE_PARM_DESC(gvm_local_ipi,
-	"GVM: deliver fixed IPIs whose destinations all run on this host without QEMU forwarding");
-
 static bool gvm_vcpu_local(struct kvm_lapic *apic)
 {
 	return apic && READ_ONCE(apic->vcpu->arch.gvm_runs_here);
@@ -1336,8 +1331,7 @@ bool kvm_gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr)
 	unsigned long bitmap, i;
 	bool ok, found = false;
 
-	if (!READ_ONCE(gvm_local_ipi) || !apic_x2apic_mode(src) ||
-	    irq.delivery_mode != APIC_DM_FIXED)
+	if (!apic_x2apic_mode(src) || irq.delivery_mode != APIC_DM_FIXED)
 		return false;
 	if (irq.shorthand == APIC_DEST_SELF)
 		return true;	/* the sender is executing on this host */
