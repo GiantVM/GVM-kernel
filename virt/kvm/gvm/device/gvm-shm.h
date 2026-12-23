@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-#ifndef KVM_X86_GVM_SHM_H
-#define KVM_X86_GVM_SHM_H
+#ifndef KVM_GVM_SHM_H
+#define KVM_GVM_SHM_H
 #include <linux/kvm_host.h>
 
 static inline bool kvm_gvm_active(struct kvm *kvm)

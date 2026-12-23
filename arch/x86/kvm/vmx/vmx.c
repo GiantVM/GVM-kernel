@@ -64,7 +64,7 @@
 #include "vmcs.h"
 #include "vmcs12.h"
 #include "vmx.h"
-#include "../gvm-shm.h"
+#include "gvm-shm.h"
 #include "x86.h"
 #include "smm.h"
 

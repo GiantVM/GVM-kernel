@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-#ifndef KVM_X86_GVM_IRQ_RDMA_H
-#define KVM_X86_GVM_IRQ_RDMA_H
+#ifndef KVM_GVM_IRQ_RDMA_H
+#define KVM_GVM_IRQ_RDMA_H
 #include <linux/err.h>
 struct socket;
 struct gvm_irq_rdma;

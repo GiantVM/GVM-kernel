@@ -15,9 +15,6 @@
 
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
-#ifdef CONFIG_X86
-#include "mmu.h"
-#endif
 #include "dsm.h" /* KVM_DSM_DEBUG */
 #include "dsm-util.h"
 

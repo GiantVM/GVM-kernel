@@ -1,5 +1,5 @@
-#ifndef ARCH_X86_KVM_DSM_H
-#define ARCH_X86_KVM_DSM_H
+#ifndef KVM_GVM_DSM_H
+#define KVM_GVM_DSM_H
 
 #include <linux/kvm_host.h>
 
@@ -11,6 +11,9 @@
 #error "At least one DSM protocol should be appointed."
 #endif
 
+int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
+		gfn_t gfn, bool is_smm, int write);
+long gvm_dma_ioctl(struct kvm *kvm, unsigned int ioctl, void __user *argp);
 int kvm_dsm_acquire_page(struct kvm *kvm, struct kvm_memory_slot **slot,
 		gfn_t gfn, bool write);
 int kvm_dsm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
@@ -39,4 +42,4 @@ int kvm_dsm_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 void kvm_dsm_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot);
 
 
-#endif /* ARCH_X86_KVM_DSM_H */
+#endif /* KVM_GVM_DSM_H */

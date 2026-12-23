@@ -1,5 +1,5 @@
-#ifndef ARCH_X86_KVM_DSM_UTIL_H
-#define ARCH_X86_KVM_DSM_UTIL_H
+#ifndef KVM_GVM_DSM_UTIL_H
+#define KVM_GVM_DSM_UTIL_H
 
 #include <linux/kvm_host.h>
 #include "gvm-types.h"
@@ -61,16 +61,7 @@ extern bool kvm_dsm_dbg_verbose;
 #endif
 
 
-#ifdef CONFIG_ARM64
-#include <asm/kvm_pgtable.h>
-#define ACC_EXEC_MASK KVM_PGTABLE_PROT_X
-#define ACC_WRITE_MASK KVM_PGTABLE_PROT_W
-#define ACC_USER_MASK KVM_PGTABLE_PROT_R
-#else
-#define ACC_EXEC_MASK    1
-#define ACC_WRITE_MASK   PT_WRITABLE_MASK
-#define ACC_USER_MASK    PT_USER_MASK
-#endif
+#include "gvm-access.h"
 #define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
 
 #define DSM_DMA_MAX SZ_64K
@@ -373,4 +364,4 @@ void kvm_dsm_report_profile(struct kvm *kvm);
 
 
 
-#endif /* ARCH_X86_KVM_DSM_UTIL_H */
+#endif /* KVM_GVM_DSM_UTIL_H */

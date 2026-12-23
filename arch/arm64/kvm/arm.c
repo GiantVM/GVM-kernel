@@ -250,11 +250,15 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_COUNTER_OFFSET:
 		r = 1;
 		break;
+	case KVM_CAP_GVM_IRQ_RDMA:
 	case KVM_CAP_GVM_TRANSPORTS:
+	case KVM_CAP_GVM_IRQ_LINKS:
+	case KVM_CAP_GVM_IOEVENTFD:
 	case KVM_CAP_GVM_DMA:
-	case KVM_CAP_ARM_DSM:
 		if (PAGE_SIZE != KVM_DSM_PGSIZE || is_protected_kvm_enabled())
 			return 0;
+		if (ext == KVM_CAP_GVM_IRQ_RDMA)
+			return !!(kvm_gvm_caps() & KVM_GVM_CAP_RDMA);
 		return ext == KVM_CAP_GVM_TRANSPORTS ? kvm_gvm_caps() :
 						       !!kvm_gvm_caps();
 	case KVM_CAP_SET_GUEST_DEBUG2:
@@ -793,9 +797,10 @@ static int check_vcpu_requests(struct kvm_vcpu *vcpu)
 {
 	if (kvm_request_pending(vcpu)) {
 		if (kvm_check_request(KVM_REQ_GVM_FORWARD, vcpu)) {
-			vcpu->run->exit_reason = KVM_EXIT_DSM_SEND_IRQ;
-			vcpu->run->gvm_arm = vcpu->arch.gvm_event;
-			return 0;
+			int ret = kvm_gvm_send_event(vcpu->kvm, &vcpu->arch.gvm_event);
+
+			if (ret)
+				return ret;
 		}
 		if (kvm_check_request(KVM_REQ_SLEEP, vcpu))
 			kvm_vcpu_sleep(vcpu);
@@ -1204,6 +1209,15 @@ int kvm_vm_ioctl_irq_line(struct kvm *kvm, struct kvm_irq_level *irq_level,
 		if (irq_num < VGIC_NR_PRIVATE_IRQS)
 			return -EINVAL;
 
+		if (smp_load_acquire(&kvm->arch.gvm_irqs)) {
+			struct kvm_gvm_arm_event event = {
+				.kind = KVM_GVM_ARM_SPI, .target = irq_num,
+				.value = !!level,
+			};
+			int ret = kvm_vgic_inject_irq(kvm, 0, irq_num, level, NULL);
+
+			return ret ?: kvm_gvm_send_event(kvm, &event);
+		}
 		return kvm_vgic_inject_irq(kvm, 0, irq_num, level, NULL);
 	}
 
@@ -1602,11 +1616,14 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	case KVM_DSM_MEMPIN:
 	case KVM_DSM_MEMCPY:
 	case KVM_GVM_DMA_TRY_PIN:
+	case KVM_GVM_IRQ_LINKS:
+	case KVM_GVM_IRQ_RDMA_LINKS:
+	case KVM_GVM_NOTIFY_LINKS:
+	case KVM_GVM_IOEVENTFD:
 	case KVM_GVM_DMA_COPY:
 		if (PAGE_SIZE != KVM_DSM_PGSIZE || is_protected_kvm_enabled())
 			return -EOPNOTSUPP;
 		return kvm_gvm_ioctl(kvm, ioctl, arg);
-	case KVM_GVM_ARM_INJECT:
 	case KVM_GVM_ARM_LOCAL_CPUS:
 		return kvm_gvm_ioctl(kvm, ioctl, arg);
 	case KVM_CREATE_IRQCHIP: {

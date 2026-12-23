@@ -7,6 +7,7 @@ ccflags-y += -I $(srctree)/$(src)
 
 include $(srctree)/virt/kvm/Makefile.kvm
 include $(srctree)/virt/kvm/gvm/Makefile.kvm
+kvm-gvm-y += gvm/gic.o
 
 obj-$(CONFIG_KVM) += kvm.o
 obj-$(CONFIG_KVM) += hyp/

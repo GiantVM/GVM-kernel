@@ -15,34 +15,50 @@ static int gvm_create(struct kvm *kvm)
 
 static void gvm_stop(struct kvm *kvm)
 {
-#ifdef CONFIG_X86
 	gvm_notify_stop(kvm);
 	gvm_irq_stop(kvm);
-#else
 	kvm_dsm_stop(kvm);
-#endif
 }
 
 static void gvm_destroy(struct kvm *kvm)
 {
-#ifdef CONFIG_X86
 	gvm_notify_free(kvm);
 	gvm_irq_free(kvm);
-	kvm_gvm_shm_leave(kvm);
-#endif
+	gvm_arch_destroy(kvm);
 	kvm_dsm_free(kvm);
 	kfree(kvm->arch.gvm);
 	kvm->arch.gvm = NULL;
 }
 
+static long gvm_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
+{
+	void __user *argp = (void __user *)arg;
+	int r;
+
+	switch (ioctl) {
+	case KVM_GVM_NOTIFY_LINKS:
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
+		r = gvm_notify_attach(kvm, argp);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
+		break;
+	case KVM_GVM_IOEVENTFD:
+		r = gvm_notify_export(kvm, argp);
+		break;
+	case KVM_GVM_IRQ_RDMA_LINKS:
+	case KVM_GVM_IRQ_LINKS:
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
+		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
+		return r;
+	default:
+		return gvm_arch_ioctl(kvm, ioctl, arg);
+	}
+	return r;
+}
+
 static struct kvm_gvm_ops gvm_ops __ro_after_init = {
 	.owner = THIS_MODULE,
-	.ioctl = gvm_arch_ioctl,
-#ifdef CONFIG_X86
-	.ipi_targets_local = gvm_ipi_targets_local,
-#else
-	.forward = gvm_arm_forward,
-#endif
+	.ioctl = gvm_ioctl,
 	.create = gvm_create,
 	.stop = gvm_stop,
 	.destroy = gvm_destroy,
@@ -55,23 +71,12 @@ static struct kvm_gvm_ops gvm_ops __ro_after_init = {
 	.register_memslot_hva = kvm_dsm_register_memslot_hva,
 	.add_memslot = kvm_dsm_add_memslot,
 	.remove_memslot = kvm_dsm_remove_memslot,
-#ifdef CONFIG_X86
-	.irq_apic_base = gvm_irq_apic_base,
-	.irq_apic_write = gvm_irq_apic_write,
-	.irq_remote = gvm_irq_remote,
-	.irq_send = gvm_irq_send,
-	.irq_eoi = gvm_irq_eoi,
-	.irq_bus_read = gvm_irq_bus_read,
-	.irq_bus_write = gvm_irq_bus_write,
-#endif
 };
 
 static int __init gvm_init(void)
 {
 	gvm_ops.caps = kvm_dsm_transports();
-#ifdef CONFIG_X86
-	gvm_ops.caps |= KVM_GVM_CAP_SHM;
-#endif
+	gvm_arch_init(&gvm_ops);
 	return kvm_gvm_register(&gvm_ops);
 }
 

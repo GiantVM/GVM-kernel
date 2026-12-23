@@ -283,23 +283,6 @@ struct kvm_xen_exit {
 
 /* for KVM_RUN, returned by mmap(vcpu_fd, offset=0) */
 #ifdef __aarch64__
-#define KVM_CAP_ARM_DSM 240
-#define KVM_GVM_ARM_SGI       1
-#define KVM_GVM_ARM_CPU_ON    2
-#define KVM_GVM_ARM_DIST      3
-#define KVM_GVM_ARM_SPI       4
-#define KVM_GVM_ARM_TLBI      5
-
-/* Fixed-size payload shared by KVM_RUN and the receiving VM ioctl. */
-struct kvm_gvm_arm_event {
-	__u32 kind;
-	__u32 source;
-	__u32 target;
-	__u32 flags;
-	__u64 address;
-	__u64 value;
-};
-#define KVM_GVM_ARM_INJECT _IOW(KVMIO, 0xf6, struct kvm_gvm_arm_event)
 #define KVM_GVM_ARM_LOCAL_CPUS _IOW(KVMIO, 0xfa, __u32)
 #endif
 
@@ -346,9 +329,6 @@ struct kvm_run {
 		} x2msr_base;
 		
 		
-#ifdef __aarch64__
-		struct kvm_gvm_arm_event gvm_arm;
-#endif
 		/* KVM_EXIT_UNKNOWN */
 		struct {
 			__u64 hardware_exit_reason;

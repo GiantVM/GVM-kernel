@@ -21,10 +21,7 @@
 #include <linux/kvm.h>
 #include "dsm-util.h"
 #include "ivy.h"
-#ifdef CONFIG_X86
-#include "mmu.h"
 #include "gvm-trace.h"
-#endif
 
 #include <linux/kthread.h>
 #include <linux/mmu_context.h>
@@ -971,10 +968,7 @@ int ivy_kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		}
 	}
 	/* Diagnostic event after the local fast path, under the DSM page lock. */
-#ifdef CONFIG_X86
 	trace_gvm_dsm_request(kvm->arch.dsm_id, gfn, write, dsm_is_initial(slot, vfn));
-#endif
-
 
 	BUG_ON(dsm_is_initial(slot, vfn) && dsm_get_prob_owner(slot, vfn) != 0);
 

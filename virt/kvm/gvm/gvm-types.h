@@ -112,9 +112,7 @@ struct kvm_gvm {
 
 	u32 cluster_iplist_len;
 	char **cluster_iplist;
-#ifdef CONFIG_X86
 	struct gvm_notify *gvm_notify;
-#endif
 #ifdef KVM_DSM_PF_PROFILE
 	ulong total_dsm_pfs;
 	ulong total_tx_bytes;

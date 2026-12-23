@@ -75,81 +75,14 @@ bool gvm_ipi_targets_local(struct kvm_lapic *src, u64 icr)
 	return found;
 }
 
-/*
- * DSM owners share a time origin, not a memory page. Install each new
- * slope at the current point on the previous line. Bound phase recovery
- * to 50 ppm over a one-second horizon. Never step the running VM.
- */
-static int gvm_set_tsc(struct kvm *kvm, void __user *argp)
-{
-	struct kvm_arch *ka = &kvm->arch;
-	struct kvm_gvm_tsc sample;
-	unsigned long flags;
-	u64 now, ratio, guest, target;
-	s64 error, ppb;
-
-	if (!READ_ONCE(ka->dsm_enabled) || !kvm_gvm_tsc_khz())
-		return -EOPNOTSUPP;
-	if (copy_from_user(&sample, argp, sizeof(sample)))
-		return -EFAULT;
-	if (!tsc_khz || sample.khz != tsc_khz ||
-	    sample.rate_ppb < -200000 || sample.rate_ppb > 200000)
-		return -EINVAL;
-
-	ppb = sample.rate_ppb;
-	ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
-				NSEC_PER_SEC + ppb, NSEC_PER_SEC);
-	raw_spin_lock_irqsave(&ka->tsc_write_lock, flags);
-	now = rdtsc_ordered();
-	if (now - sample.host_tsc > (u64)tsc_khz * 2000) {
-		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-		return -ESTALE;
-	}
-	target = sample.guest_tsc + kvm_scale_tsc(now - sample.host_tsc, ratio);
-	guest = target;
-	if (ka->gvm_tsc_generation) {
-		guest = kvm_scale_tsc(now, ka->gvm_tsc_ratio) + ka->gvm_tsc_offset;
-		error = clamp_t(s64, target - guest, -(s64)tsc_khz, (s64)tsc_khz);
-		ppb += clamp_t(s64, div_s64(error * 1000000, tsc_khz),
-			       -50000, 50000);
-		ratio = mul_u64_u32_div(kvm_caps.default_tsc_scaling_ratio,
-					NSEC_PER_SEC + ppb, NSEC_PER_SEC);
-	}
-	if (!ratio || ratio >= kvm_caps.max_tsc_scaling_ratio) {
-		raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-		return -ERANGE;
-	}
-	ka->gvm_tsc_ratio = ratio;
-	ka->gvm_tsc_offset = guest - kvm_scale_tsc(now, ratio);
-	WRITE_ONCE(ka->gvm_tsc_generation, ka->gvm_tsc_generation + 1);
-	raw_spin_unlock_irqrestore(&ka->tsc_write_lock, flags);
-	/* Running vCPUs must leave guest mode. Sleeping ones catch up at entry. */
-	kvm_make_all_cpus_request(kvm, KVM_REQ_GVM_TSC);
-	return 0;
-}
-
 long gvm_arch_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 {
 	void __user *argp = (void __user *)arg;
 	int r;
 
 	switch (ioctl) {
-	case KVM_GVM_NOTIFY_LINKS:
-		mutex_lock(&kvm->arch.gvm->dsm_lock);
-		r = gvm_notify_attach(kvm, argp);
-		mutex_unlock(&kvm->arch.gvm->dsm_lock);
-		break;
-	case KVM_GVM_IOEVENTFD:
-		r = gvm_notify_export(kvm, argp);
-		break;
 	case KVM_GVM_SET_TSC:
 		return gvm_set_tsc(kvm, argp);
-	case KVM_GVM_IRQ_RDMA_LINKS:
-	case KVM_GVM_IRQ_LINKS:
-		mutex_lock(&kvm->arch.gvm->dsm_lock);
-		r = gvm_irq_attach(kvm, argp, ioctl == KVM_GVM_IRQ_RDMA_LINKS);
-		mutex_unlock(&kvm->arch.gvm->dsm_lock);
-		return r;
 	case KVM_GVM_SHM_ENABLE: {
 		struct kvm_gvm_shm p;
 
@@ -230,4 +163,22 @@ long gvm_arch_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 	}
 out:
 	return r;
+}
+
+void gvm_arch_init(struct kvm_gvm_ops *ops)
+{
+	ops->caps |= KVM_GVM_CAP_SHM;
+	ops->arch.ipi_targets_local = gvm_ipi_targets_local;
+	ops->arch.irq_apic_base = gvm_irq_apic_base;
+	ops->arch.irq_apic_write = gvm_irq_apic_write;
+	ops->arch.irq_remote = gvm_irq_remote;
+	ops->arch.irq_send = gvm_irq_send;
+	ops->arch.irq_eoi = gvm_irq_eoi;
+	ops->arch.irq_bus_read = gvm_irq_bus_read;
+	ops->arch.irq_bus_write = gvm_irq_bus_write;
+}
+
+void gvm_arch_destroy(struct kvm *kvm)
+{
+	kvm_gvm_shm_leave(kvm);
 }

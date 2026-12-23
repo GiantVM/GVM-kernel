@@ -1,22 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0
-ccflags-y += -I$(srctree)/virt/kvm/gvm
-kvm-y += $(KVM)/gvm/core.o
+gvm := $(KVM)/gvm
+ccflags-y += -I$(srctree)/virt/kvm/gvm -I$(srctree)/virt/kvm/gvm/dsm \
+	     -I$(srctree)/virt/kvm/gvm/device -I$(srctree)/virt/kvm/gvm/transport \
+	     -I$(srctree)/arch/$(SRCARCH)/kvm/gvm
+kvm-y += $(gvm)/core.o gvm/hooks.o
 
-# Independent of whether KVM itself is built in or modular.
+# The provider is always a separate module, even with built-in KVM.
 ifdef CONFIG_KVM
 ifdef CONFIG_MODULES
 obj-m += kvm-gvm.o
-kvm-gvm-y := $(KVM)/gvm/module.o $(KVM)/gvm/rmap.o gvm-arch.o \
-	$(KVM)/gvm/dsm.o $(KVM)/gvm/dsm-util.o $(KVM)/gvm/dsm-network.o \
-	$(KVM)/gvm/ivy.o
-kvm-gvm-$(CONFIG_INET) += $(KVM)/gvm/ktcp.o
+kvm-gvm-y := $(gvm)/module.o gvm/arch.o \
+	$(gvm)/dsm/dsm.o $(gvm)/dsm/dsm-util.o $(gvm)/dsm/ivy.o $(gvm)/dsm/gvm-trace.o \
+	$(gvm)/dsm/rmap.o $(gvm)/dsm/dma.o $(gvm)/transport/dsm-network.o \
+	$(gvm)/transport/irq.o $(gvm)/device/gvm-ioeventfd.o
+kvm-gvm-$(CONFIG_INET) += $(gvm)/transport/ktcp.o
 ifneq ($(filter y m,$(CONFIG_INFINIBAND)),)
 ifeq ($(CONFIG_INFINIBAND_ADDR_TRANS),y)
 ccflags-y += -DGVM_HAVE_RDMA
-kvm-gvm-y += $(KVM)/gvm/krdma.o
-ifeq ($(SRCARCH),x86)
-kvm-gvm-y += gvm-irq-rdma.o
-endif
+kvm-gvm-y += $(gvm)/transport/krdma.o $(gvm)/transport/gvm-irq-rdma.o
 endif
 endif
 endif

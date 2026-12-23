@@ -289,6 +289,7 @@ struct kvm_arch {
 	int dsm_id;
 	const struct kvm_gvm_ops *gvm_ops;
 	struct kvm_gvm *gvm;
+	struct gvm_irq_router *gvm_irqs;
 	unsigned int local_cpu_num;
 };
 
@@ -480,6 +481,22 @@ struct vcpu_reset_state {
 	unsigned long	r0;
 	bool		be;
 	bool		reset;
+};
+
+#define KVM_GVM_ARM_SGI       1
+#define KVM_GVM_ARM_CPU_ON    2
+#define KVM_GVM_ARM_DIST      3
+#define KVM_GVM_ARM_SPI       4
+#define KVM_GVM_ARM_TLBI      5
+
+/* Internal event queued until the vCPU can sleep. */
+struct kvm_gvm_arm_event {
+	u32 kind;
+	u32 source;
+	u32 target;
+	u32 flags;
+	u64 address;
+	u64 value;
 };
 
 struct kvm_vcpu_arch {

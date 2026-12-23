@@ -23,7 +23,7 @@ kvm-$(CONFIG_KVM_XEN)	+= xen.o
 kvm-$(CONFIG_KVM_SMM)	+= smm.o
 
 include $(srctree)/virt/kvm/gvm/Makefile.kvm
-kvm-gvm-y += gvm-shm.o gvm-irq.o gvm-ioeventfd.o gvm-trace.o
+kvm-gvm-y += $(KVM)/gvm/device/gvm-shm.o gvm/apic.o gvm/tsc.o
 
 kvm-intel-y		+= vmx/vmx.o vmx/vmenter.o vmx/pmu_intel.o vmx/vmcs12.o \
 			   vmx/hyperv.o vmx/nested.o vmx/posted_intr.o
