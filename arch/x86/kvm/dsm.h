@@ -13,8 +13,6 @@
 
 int kvm_dsm_acquire_page(struct kvm *kvm, struct kvm_memory_slot **slot,
 		gfn_t gfn, bool write);
-bool kvm_dsm_fetch_guest_fast(struct kvm_vcpu *vcpu, gpa_t gpa,
-		void *data, unsigned int bytes);
 int kvm_dsm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 		struct kvm_memory_slot **slot, gfn_t gfn, bool write);
 void kvm_dsm_release_page(struct kvm *kvm, struct kvm_memory_slot *slot,

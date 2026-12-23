@@ -68,7 +68,6 @@ int dsm_create_memslot(struct kvm_dsm_memory_slot *slot,
 	for (i = 0; i < npages; i++) {
 #ifdef IVY_KVM_DSM
 		mutex_init(&slot->vfn_dsm_state[i].fast_path_lock);
-		rwlock_init(&slot->vfn_dsm_state[i].fetch_lock);
 #endif
 		mutex_init(&slot->vfn_dsm_state[i].lock);
 	}
@@ -151,7 +150,6 @@ printk("dsm_lock_retry, get gfn %llx by vfn %llx and slot_base_vfn %llx",
 #else
 	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
 #endif
-	dsm_fetch_block(slot, vfn);
 }
 
 void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
@@ -161,7 +159,6 @@ void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 	if (memslot != NULL)
 		gfn += memslot->base_gfn;
 	// printk("dsm_unlock at gfn %llx",gfn);
-	dsm_fetch_unblock(slot, slot->base_vfn + gfn);
 	mutex_unlock(&slot->vfn_dsm_state[gfn].lock);
 }
 
@@ -180,11 +177,7 @@ int __kvm_dsm_trylock(struct mutex *l)
 
 int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
-       int ret = __kvm_dsm_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
-
-       if (ret > 0)
-               dsm_fetch_block(slot, vfn);
-       return ret;
+	return __kvm_dsm_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
 }
 
 int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,

@@ -320,42 +320,11 @@ int kvm_write_guest_page_nonlocal(struct kvm *kvm,
  * pass a boolean value to kvm_dsm_release_page to indicate whether it should
  * release the fast_path lock.
  */
-/*
- * Exclude instruction readers before changing local DSM state or backing data.
- * A transaction may sleep waiting for another host, so keep only a blocker,
- * never a spin lock, across it.  Independent invalidate and transaction writers
- * may overlap: the existing DSM locks still serialize their own operations.
- */
-static inline void dsm_fetch_block(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
-{
-#ifdef IVY_KVM_DSM
-	struct kvm_dsm_info *info = &slot->vfn_dsm_state[vfn - slot->base_vfn];
-
-	write_lock(&info->fetch_lock);
-	info->fetch_writers++;
-	write_unlock(&info->fetch_lock);
-#endif
-}
-
-static inline void dsm_fetch_unblock(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
-{
-#ifdef IVY_KVM_DSM
-	struct kvm_dsm_info *info = &slot->vfn_dsm_state[vfn - slot->base_vfn];
-
-	write_lock(&info->fetch_lock);
-	info->fetch_writers--;
-	write_unlock(&info->fetch_lock);
-#endif
-}
-
 static inline void dsm_lock_fast_path(struct kvm_dsm_memory_slot *slot,
 		hfn_t vfn, bool is_server)
 {
 #ifdef IVY_KVM_DSM
 	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_lock);
-	/* Invalidate deliberately does not take dsm_lock(). */
-	if (is_server)
-		dsm_fetch_block(slot, vfn);
 	if (!is_server) {
 		/*
 		 * Only one vCPU can modify this value hence here is no data race.
@@ -373,8 +342,6 @@ static inline void dsm_unlock_fast_path(struct kvm_dsm_memory_slot *slot,
 			slot->base_vfn].fast_path_locked)) {
 		return;
 	}
-	if (is_server)
-		dsm_fetch_unblock(slot, vfn);
 	mutex_unlock(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_lock);
 	if (!is_server) {
 		atomic_set_release(&slot->vfn_dsm_state[vfn - slot->base_vfn].fast_path_locked, false);

@@ -1099,9 +1099,6 @@ struct kvm_dsm_info {
 	DECLARE_BITMAP(copyset, DSM_MAX_INSTANCES);
 	struct mutex fast_path_lock;
 	atomic_t fast_path_locked;
-	/* Only held across a bounded, fault-disabled instruction copy. */
-	rwlock_t fetch_lock;
-	unsigned int fetch_writers;
 #endif
 	atomic_t pinned_read;
 	atomic_t pinned_write;
@@ -1656,7 +1653,6 @@ struct kvm_vcpu_stat {
 	u64 io_exits;
 	u64 mmio_exits;
 	u64 insn_fetch;
-	u64 dsm_fetch_fast;
 	u64 gvm_ipi_local;
 	u64 gvm_ipi_local_fast;
 	u64 gvm_ipi_forward;

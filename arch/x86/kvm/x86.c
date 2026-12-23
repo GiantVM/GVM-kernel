@@ -287,7 +287,6 @@ const struct _kvm_stats_desc kvm_vcpu_stats_desc[] = {
 	STATS_DESC_COUNTER(VCPU, io_exits),
 	STATS_DESC_COUNTER(VCPU, mmio_exits),
 	STATS_DESC_COUNTER(VCPU, insn_fetch),
-	STATS_DESC_COUNTER(VCPU, dsm_fetch_fast),
 	STATS_DESC_COUNTER(VCPU, gvm_ipi_local),
 	STATS_DESC_COUNTER(VCPU, gvm_ipi_local_fast),
 	STATS_DESC_COUNTER(VCPU, gvm_ipi_forward),
@@ -7597,10 +7596,6 @@ static int kvm_fetch_guest_virt(struct x86_emulate_ctxt *ctxt,
 		bytes = (unsigned)PAGE_SIZE - offset;
 	
 	vcpu->stat.insn_fetch++;
-	if (kvm_dsm_fetch_guest_fast(vcpu, gpa, val, bytes)) {
-		vcpu->stat.dsm_fetch_fast++;
-		return X86EMUL_CONTINUE;
-	}
 
 	struct kvm_memory_slot *slot;
 	if (kvm_dsm_vcpu_acquire_page(vcpu, &slot, gpa >> PAGE_SHIFT, false) < 0)

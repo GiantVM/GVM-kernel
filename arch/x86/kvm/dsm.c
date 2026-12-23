@@ -54,57 +54,6 @@ module_param_cb(dsm_conn_threads, &dsm_conn_threads_ops, &dsm_conn_threads, 0444
 MODULE_PARM_DESC(dsm_conn_threads,
 	"DSM request handlers per accepted RDMA/TCP connection (1-256, default 16; load-time only)");
 
-/* The gate is always maintained, so this read path can be toggled safely. */
-static bool dsm_parallel_fetch;
-module_param(dsm_parallel_fetch, bool, 0644);
-MODULE_PARM_DESC(dsm_parallel_fetch,
-	"Allow parallel local instruction reads from coherent DSM pages");
-
-bool kvm_dsm_fetch_guest_fast(struct kvm_vcpu *vcpu, gpa_t gpa,
-		void *data, unsigned int bytes)
-{
-#ifdef IVY_KVM_DSM
-	struct kvm *kvm = vcpu->kvm;
-	struct kvm_memory_slot *slot;
-	struct kvm_dsm_memory_slot *hvaslot;
-	struct kvm_dsm_info *info;
-	gfn_t gfn = gpa >> PAGE_SHIFT;
-	hfn_t vfn;
-	bool copied = false;
-
-	if (!READ_ONCE(dsm_parallel_fetch) || !kvm->arch.dsm_enabled ||
-	    kvm->mm != current->mm || !bytes || bytes > 15 ||
-	    bytes > PAGE_SIZE - offset_in_page(gpa))
-		return false;
-	/* The caller holds kvm->srcu, just as the regular acquire path does. */
-	slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
-	if (!slot || slot->id >= KVM_USER_MEM_SLOTS ||
-	    slot->flags & KVM_MEMSLOT_INVALID)
-		return false;
-	hvaslot = gfn_to_hvaslot(kvm, slot, gfn);
-	if (!hvaslot)
-		return false;
-	vfn = __gfn_to_vfn_memslot(slot, gfn);
-	info = &hvaslot->vfn_dsm_state[vfn - hvaslot->base_vfn];
-	/* Never spin behind a writer; let the existing path resolve the page. */
-	if (!read_trylock(&info->fetch_lock))
-		return false;
-	if (info->fetch_writers || !dsm_is_readable(hvaslot, vfn))
-		goto out;
-	/*
-	 * Do not fault or schedule while holding the read lock.  A missing host
-	 * mapping (or a short copy) falls back to the original acquire/copy.
-	 * No instruction bytes or translations are cached between invocations.
-	 */
-	copied = !kvm_vcpu_read_guest_atomic(vcpu, gpa, data, bytes);
-out:
-	read_unlock(&info->fetch_lock);
-	return copied;
-#else
-	return false;
-#endif
-}
-
 static int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		gfn_t gfn, bool is_smm, int write);
 
