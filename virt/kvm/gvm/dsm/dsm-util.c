@@ -15,135 +15,21 @@
 
 #include <linux/kvm_host.h>
 #include <linux/kvm.h>
-#include "dsm.h" /* KVM_DSM_DEBUG */
+#include "dsm.h"
 #include "dsm-util.h"
 
 #include <linux/kthread.h>
 #include <linux/mmu_context.h>
-// #include <linux/jhash.h>
-
 
 int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr)
 {
 	if (addr == NULL) {
 		return -EINVAL;
 	}
-	// printk("get_dsm_address 34");
 	sprintf(addr->port, "%d", 37710 + dsm_id);
 	addr->host = kvm->arch.gvm->cluster_iplist[dsm_id];
 
 	return 0;
-}
-
-void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, 
-	hfn_t vfn, struct kvm_memory_slot *memslot)
-{
-#ifdef KVM_DSM_DEBUG
-	char cur_comm[TASK_COMM_LEN];
-#ifdef CONFIG_DEBUG_MUTEXES
-	char lock_owner_comm[TASK_COMM_LEN];
-#endif
-	int retry_cnt = 0;
-
-	retry_cnt = 0;
-	while (!mutex_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock)) {
-		usleep_range(10, 10);
-		retry_cnt++;
-		/* ~10s */
-		if (retry_cnt > 1000000) {
-printk("try to get gfn by vfn %llx and slot_base_vfn(dsm_mem) %llx",vfn,slot->base_vfn);
-			gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL,NULL);
-printk("dsm_lock_retry, get gfn %llx by vfn %llx and slot_base_vfn %llx",
- gfn,vfn,slot->base_vfn);
-			get_task_comm(cur_comm, current);
-#ifdef CONFIG_DEBUG_MUTEXES
-			get_task_comm(lock_owner_comm, slot->vfn_dsm_state[vfn -
-				slot->base_vfn].lock.owner);
-			printk(KERN_ERR "%s: task %s DEADLOCK (held by %s) on gfn[%llu] "
-					"vfn[%llu] caller %pf\n",
-					__func__, cur_comm, lock_owner_comm, gfn, vfn,
-					__builtin_return_address(0));
-#else
-			printk(KERN_ERR "%s: task %s DEADLOCK on gfn[%llu] "
-					"vfn[%llu] caller %pf\n",
-					__func__, cur_comm, gfn, vfn,
-					__builtin_return_address(0));
-#endif
-			retry_cnt = 0;
-		}
-	}
-	// printk("dsm_lock at gfn %llx",vfn - slot->base_vfn);
-
-#else
-	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
-#endif
-}
-
-void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-		struct kvm_memory_slot *memslot)
-{
-	gfn_t gfn = vfn - slot->base_vfn;
-	if (memslot != NULL)
-		gfn += memslot->base_gfn;
-	// printk("dsm_unlock at gfn %llx",gfn);
-	mutex_unlock(&slot->vfn_dsm_state[gfn].lock);
-}
-
-int __kvm_dsm_trylock(struct mutex *l)
-{
-       int retry_cnt = 0;
-
-       while (!mutex_trylock(l)) {
-               retry_cnt++;
-               if (retry_cnt > 1024) {
-                       return -EAGAIN;
-               }
-       }
-       return 1;
-}
-
-int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn)
-{
-	return __kvm_dsm_trylock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
-}
-
-int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-               int *retry_cnt, struct kvm_memory_slot *memslot)
-{
-#ifdef KVM_DSM_DEBUG
-       int ret;
-       char cur_comm[TASK_COMM_LEN];
-#ifdef CONFIG_DEBUG_MUTEXES
-       char lock_owner_comm[TASK_COMM_LEN];
-#endif
-       gfn_t gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, NULL, NULL,NULL);
-
-       ret = dsm_trylock(kvm, slot, vfn);
-       if (ret == -EAGAIN && retry_cnt) {
-               (*retry_cnt)++;
-               if (*retry_cnt > 1000000) {
-                       get_task_comm(cur_comm, current);
-#ifdef CONFIG_DEBUG_MUTEXES
-                       get_task_comm(lock_owner_comm, slot->vfn_dsm_state[vfn -
-                               slot->base_vfn].lock.owner);
-                       printk(KERN_ERR "%s: task %s DEADLOCK (held by %s) on gfn[%llu] "
-                                       "vfn[%llu] caller %pf\n",
-                                       __func__, cur_comm, lock_owner_comm, gfn, vfn,
-                                       __builtin_return_address(0));
-#else
-                       printk(KERN_ERR "%s: task %s DEADLOCK on gfn[%llu] "
-                                       "vfn[%llu] caller %pf\n",
-                                       __func__, cur_comm, gfn, vfn,
-                                       __builtin_return_address(0));
-#endif
-                       *retry_cnt = 0;
-               }
-               usleep_range(10, 10);
-       }
-	   return ret;
-#else
-       return dsm_trylock(kvm, slot, vfn);
-#endif
 }
 
 int dsm_encode_diff(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
@@ -153,14 +39,7 @@ int dsm_encode_diff(struct kvm_dsm_memory_slot *slot, hfn_t vfn,
 	int length = PAGE_SIZE;
 
 #ifdef KVM_DSM_W_SHARED
-	/*
-	 * The same versions denote there is no need to fetch page (an ack is still
-	 * necessary).
-	 *
-	 * FIXME: At the initialization period, version of pages in kvm 0 should be
-	 * 1. However, due to the complexity of hvaslot initialization
-	 * (insert/remove, backup balabala...), it's not implemented yet.
-	 */
+	/* Suppress the payload only after the initial version window. */
 	if (version >= 20 && version == dsm_get_version(slot, vfn)) {
 		return 0;
 	}
@@ -192,8 +71,6 @@ int kvm_dsm_connect(struct kvm *kvm, int dest_id, kconnection_t **conn_sock)
 				kvm->arch.dsm_id, dest_id);
 		return ret;
 	}
-	printk(KERN_INFO "kvm-dsm: node-%d established connection with node-%d [%s:%s]\n",
-			kvm->arch.dsm_id, dest_id, addr.host, addr.port);
 	return 0;
 }
 
@@ -220,111 +97,3 @@ int kvm_write_guest_page_nonlocal(struct kvm *kvm,
 	kthread_unuse_mm(kvm->mm);
 	return ret;
 }
-
-#ifdef KVM_DSM_PF_PROFILE
-void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn, bool write, int resp_len)
-{
-	unsigned long index;
-
-	/* Data race here doesn't matter, I suppose. */
-	kvm->arch.gvm->total_dsm_pfs++;
-	kvm->arch.gvm->total_tx_bytes += resp_len;
-
-	index = vfn - slot->base_vfn;
-	/* Already serialized by the caller's per-page DSM lock. Diagnostic
-	 * readers take approximate snapshots; no atomic RMW is necessary. */
-	if (write) {
-		u32 count = READ_ONCE(slot->vfn_dsm_state[index].write_pf);
-		if (count != U32_MAX)
-			WRITE_ONCE(slot->vfn_dsm_state[index].write_pf, count + 1);
-	} else {
-		u32 count = READ_ONCE(slot->vfn_dsm_state[index].read_pf);
-		if (count != U32_MAX)
-			WRITE_ONCE(slot->vfn_dsm_state[index].read_pf, count + 1);
-	}
-}
-
-struct dsm_profile_info {
-	hfn_t vfn;
-	gfn_t gfn;
-	u8 as_id;
-	unsigned read_pf;
-	unsigned write_pf;
-};
-
-/* Find the N pages with maximum read and write. */
-void kvm_dsm_report_profile(struct kvm *kvm)
-{
-	#define N 10
-	int idx;
-	struct kvm_dsm_memslots *slots;
-	struct kvm_dsm_memory_slot *slot;
-	struct kvm_dsm_info *info;
-
-	struct dsm_profile_info read_most[N] = {};
-	struct dsm_profile_info write_most[N] = {};
-	unsigned read_faults = 0, write_faults = 0;
-	int i, j, k;
-
-	/* TODO: Use priority queue */
-	idx = srcu_read_lock(&kvm->srcu);
-	slots = __kvm_hvaslots(kvm);
-
-	for (i = 0; i < N; i++) {
-		for (j = 0; j < slots->used_slots; j++) {
-			slot = &slots->memslots[j];
-			for (k = 0; k < slot->npages; k++) {
-				info = &slot->vfn_dsm_state[k];
-				if (READ_ONCE(info->read_pf) > read_faults && (i == 0 ||
-							READ_ONCE(info->read_pf) < read_most[i - 1].read_pf)) {
-					read_faults = READ_ONCE(info->read_pf);
-					read_most[i].read_pf = READ_ONCE(info->read_pf);
-					read_most[i].write_pf = READ_ONCE(info->write_pf);
-					read_most[i].vfn = slot->base_vfn + k;
-					read_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &read_most[i].as_id, NULL,NULL);
-				}
-				if (READ_ONCE(info->write_pf) > write_faults && (i == 0 ||
-							READ_ONCE(info->write_pf) < write_most[i - 1].write_pf)) {
-					write_faults = READ_ONCE(info->write_pf);
-					write_most[i].read_pf = READ_ONCE(info->read_pf);
-					write_most[i].write_pf = READ_ONCE(info->write_pf);
-					write_most[i].vfn = slot->base_vfn + k;
-					write_most[i].gfn = __kvm_dsm_vfn_to_gfn(slot, false,
-							slot->base_vfn + k, &write_most[i].as_id, NULL,NULL);
-				}
-			}
-		}
-		read_faults = write_faults = 0;
-	}
-	srcu_read_unlock(&kvm->srcu, idx);
-
-	printk(KERN_INFO "kvm-dsm: node-%d most frequently read %d pages\n",
-			kvm->arch.dsm_id, N);
-	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
-	for (i = 0; i < N && read_most[i].read_pf; i++) {
-		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", read_most[i].vfn,
-				read_most[i].gfn, (int)read_most[i].as_id,
-				read_most[i].read_pf, read_most[i].write_pf);
-	}
-
-	printk(KERN_INFO "kvm-dsm: node-%d most frequently written %d pages\n",
-			kvm->arch.dsm_id, N);
-	printk(KERN_INFO "\tvfn\tgfn\tread\twrite\n");
-	for (i = 0; i < N && write_most[i].write_pf; i++) {
-		printk(KERN_INFO "\t%llx\t[%llu,%d]\t%u\t%u\n", write_most[i].vfn,
-				write_most[i].gfn, (int)write_most[i].as_id,
-				write_most[i].read_pf, write_most[i].write_pf);
-	}
-
-	printk(KERN_INFO "kvm-dsm: node-%d total page faults %lu\n",
-			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs);
-	printk(KERN_INFO "kvm-dsm: node-%d average bytes %lu\n",
-			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs ?
-			kvm->arch.gvm->total_tx_bytes / kvm->arch.gvm->total_dsm_pfs : 0);
-	printk(KERN_INFO "kvm-dsm: node-%d average tx latency %luus\n",
-			kvm->arch.dsm_id, kvm->arch.gvm->total_dsm_pfs ?
-			kvm->arch.gvm->total_tx_latency / kvm->arch.gvm->total_dsm_pfs : 0);
-}
-#endif

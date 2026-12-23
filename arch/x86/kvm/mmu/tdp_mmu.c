@@ -963,9 +963,8 @@ static int tdp_mmu_map_handle_target_level(struct kvm_vcpu *vcpu,
 		return RET_PF_RETRY;
 
 	if (unlikely(!fault->slot))
-		new_spte = make_mmio_spte(vcpu, iter->gfn, dsm_access); // ACC_ALL
+		new_spte = make_mmio_spte(vcpu, iter->gfn, dsm_access);
 	else{
-		// printk("tdp_mmu_map_handle_target_level call make spte");
 		wrprot = make_spte(vcpu, sp, fault->slot, dsm_access, iter->gfn,
 					 fault->pfn, iter->old_spte, fault->prefetch, true,
 					 fault->map_writable, &new_spte);
@@ -1121,7 +1120,6 @@ map_target_level:
 	ret = tdp_mmu_map_handle_target_level(vcpu, fault, &iter,dsm_access);
 
 retry:
-	// printk("in tdp map test hvaslot: %llx",gfn_to_hvaslot(vcpu->kvm,fault->slot,fault->gfn)->base_vfn);
 	rcu_read_unlock();
 	return ret;
 }

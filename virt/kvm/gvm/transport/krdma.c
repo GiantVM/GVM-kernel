@@ -27,9 +27,6 @@
 #include "gvm-rdma.h"
 #include "channel.h"
 
-static bool dbg = 0;
-#define pgprintk(x...) do { if (dbg) printk(x); } while (0)
-
 typedef struct krdma_send_trans {
 	/* For DMA */
 	void *send_buf;
@@ -153,25 +150,17 @@ static int krdma_cma_event_handler(struct rdma_cm_id *cm_id,
 
 	switch (event->event) {
 	case RDMA_CM_EVENT_ADDR_RESOLVED:
-		pgprintk("%s: RDMA_CM_EVENT_ADDR_RESOLVED, cm_id %p\n",
-				__func__, cm_id);
 		cb->state = KRDMA_ADDR_RESOLVED;
 		break;
 
 	case RDMA_CM_EVENT_ROUTE_RESOLVED:
-		pgprintk("%s: RDMA_CM_EVENT_ROUTE_RESOLVED, cm_id %p\n",
-				__func__, cm_id);
 		cb->state = KRDMA_ROUTE_RESOLVED;
 		break;
 
 	case RDMA_CM_EVENT_ROUTE_ERROR:
-		pgprintk("%s: RDMA_CM_EVENT_ROUTE_ERROR, cm_id %p, error %d\n",
-				__func__, cm_id, event->status);
 		break;
 
 	case RDMA_CM_EVENT_CONNECT_REQUEST:
-		pgprintk("%s: RDMA_CM_EVENT_CONNECT_REQUEST, cm_id %p\n",
-				__func__, cm_id);
 		/* create a new cb */
 		ret = krdma_create_cb(&conn_cb, KRDMA_ACCEPT_CONN);
 		if (!ret) {
@@ -186,14 +175,10 @@ static int krdma_cma_event_handler(struct rdma_cm_id *cm_id,
 		break;
 
 	case RDMA_CM_EVENT_ESTABLISHED:
-		pgprintk("%s: RDMA_CM_EVENT_ESTABLISHED, cm_id %p\n",
-				__func__, cm_id);
 		cb->state = KRDMA_CONNECTED;
 		break;
 
 	case RDMA_CM_EVENT_DISCONNECTED:
-		pgprintk(KERN_ERR "%s: RDMA_CM_EVENT_DISCONNECTED, cm_id %p\n",
-				__func__, cm_id);
 		cb->state = KRDMA_DISCONNECTED;
 		krdma_fail(cb, -EPIPE);
 		break;
@@ -208,8 +193,7 @@ static int krdma_cma_event_handler(struct rdma_cm_id *cm_id,
 		krdma_fail(cb, -ECONNRESET);
 		break;
 	default:
-		pgprintk("%s: unknown event %d, cm_id %p\n",
-				__func__, event->event, cm_id);
+		break;
 	}
 	complete(&cb->cm_done);
 	return 0;
@@ -393,7 +377,6 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_create_id error %d\n", ret);
 		goto exit;
 	}
-	printk("created cm_id %p\n", cb->cm_id);
 
 	/* Resolve address */
 	memset(&addr, 0, sizeof(addr));
@@ -415,8 +398,6 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_resolve_route state error, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	pgprintk("rdma_resolve_addr succeed, device[%s] port_num[%u]\n",
-			cb->cm_id->device->name, cb->cm_id->port_num);
 
 	/* Resolve route. */
 	ret = rdma_resolve_route(cb->cm_id, RDMA_RESOLVE_TIMEOUT);
@@ -432,7 +413,6 @@ static int krdma_connect_single(const char *host, const char *port,
 		printk(KERN_ERR "rdma_resolve_route state error, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	pgprintk("rdma_resolve_route succeed, cm_id %p\n", cb->cm_id);
 
 	ret = krdma_prepare(cb);
 	if (ret)
@@ -456,7 +436,6 @@ static int krdma_connect_single(const char *host, const char *port,
 
 		goto free_buffers;
 	}
-	pgprintk("krdma_connect_single succeed, cm_id %p\n", cb->cm_id);
 	return 0;
 
 free_buffers:
@@ -494,7 +473,6 @@ retry:
 		 */
 		smp_mb();
 		*conn_cb = cb;
-		printk("%s: %p krdma_connect succeed\n", __func__, cb);
 		return 0;
 	}
 	if (ret == -CLIENT_RETRY &&
@@ -537,7 +515,6 @@ int krdma_listen(const char *host, const char *port, struct krdma_cb **listen_cb
 		printk(KERN_ERR "rdma_create_id error %d\n", ret);
 		goto exit;
 	}
-	printk("created cm_id %p\n", cb->cm_id);
 
 	/* Bind address. */
 	memset(&addr, 0, sizeof(addr));
@@ -550,15 +527,12 @@ int krdma_listen(const char *host, const char *port, struct krdma_cb **listen_cb
 		printk(KERN_ERR "rdma_bind_addr failed, ret %d\n", ret);
 		goto free_cm_id;
 	}
-	printk("rdma_bind_addr succeed, device[%s] port_num[%u]\n",
-			cb->cm_id->device->name, cb->cm_id->port_num);
 
 	ret = rdma_listen(cb->cm_id, 3);
 	if (ret) {
 		printk(KERN_ERR "rdma_listen failed: %d\n", ret);
 		goto free_cm_id;
 	}
-	printk("rdma_listen start...\n");
 	return 0;
 
 free_cm_id:
@@ -599,8 +573,6 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 	list_add_tail(&cb->list, &listen_cb->active_conn);
 	*accept_cb = cb;
 
-	printk("get connection, cm_id %p\n", cb->cm_id);
-
 	ret = krdma_prepare(cb);
 	if (ret)
 		goto free_buffers;
@@ -619,13 +591,6 @@ int krdma_accept(struct krdma_cb *listen_cb, struct krdma_cb **accept_cb,
 				 __func__, cb->state);
 		goto free_buffers;
 	}
-
-	printk("new connection accepted with the following attributes:\n"
-		"local: %pI4:%d\nremote: %pI4:%d\n",
-		&((struct sockaddr_in *)&cb->cm_id->route.addr.src_addr)->sin_addr.s_addr,
-		ntohs(((struct sockaddr_in *)&cb->cm_id->route.addr.src_addr)->sin_port),
-		&((struct sockaddr_in *)&cb->cm_id->route.addr.dst_addr)->sin_addr.s_addr,
-		ntohs(((struct sockaddr_in *)&cb->cm_id->route.addr.dst_addr)->sin_port));
 
 	return 0;
 

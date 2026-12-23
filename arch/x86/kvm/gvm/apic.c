@@ -81,8 +81,6 @@ static int apply_apic_base(struct irq_peer *p, const struct irq_msg *m)
 	kvm_vcpu_srcu_read_unlock(v);
 	vcpu_put(v);
 	mutex_unlock(&v->mutex);
-	if (!ret)
-		p->base_updates++;
 	return ret ? -EINVAL : 0;
 }
 

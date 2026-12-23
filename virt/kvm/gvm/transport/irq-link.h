@@ -10,7 +10,6 @@
 struct irq_peer {
 	struct kvm *kvm;
 	struct gvm_channel channel;
-	u64 sent, received, base_updates;
 	struct task_struct *tx, *rx;
 	spinlock_t lock;
 	wait_queue_head_t wait;

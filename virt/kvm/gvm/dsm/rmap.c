@@ -227,8 +227,6 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 	kvm_dsm_rmap_t *head;
 	bool flush = false;
 
-	dsm_debug_v("kvm[%d] set vfn[%llu] to dsm_access[%lu]", kvm->arch.dsm_id,
-			vfn, dsm_access);
 	/*
 	 * This should rarely race since we almost always do the memslot
 	 * manipulation at the initialization stage and never modify them

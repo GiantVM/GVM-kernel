@@ -327,8 +327,6 @@ struct gvm_channel_rdma *gvm_channel_rdma_open(struct socket *sock, bool server,
 		rdma_destroy_id(l->listener);
 		l->listener = NULL;
 	}
-	pr_info("kvm-gvm: channel RDMA device=%s port=%u qp=%u\n",
-		l->id->device->name, l->id->port_num, l->id->qp->qp_num);
 	return l;
 fail:
 	pr_warn("kvm-gvm: channel RDMA setup failed role=%s event=%d ret=%d\n",

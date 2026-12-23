@@ -1544,9 +1544,6 @@ struct kvm_vcpu_stat {
 	u64 io_exits;
 	u64 mmio_exits;
 	u64 insn_fetch;
-	u64 gvm_ipi_local;
-	u64 gvm_ipi_local_fast;
-	u64 gvm_ipi_forward;
 	u64 signal_exits;
 	u64 irq_window_exits;
 	u64 nmi_window_exits;

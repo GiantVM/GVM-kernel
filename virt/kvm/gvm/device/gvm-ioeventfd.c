@@ -50,7 +50,6 @@ struct notify_peer {
 	struct remote_route routes[ROUTES];
 	struct completion ack;
 	struct notice expected;
-	u64 sent, received, packets, added, removed;
 };
 
 struct gvm_notify {
@@ -203,15 +202,12 @@ static int change_route(struct notify_peer *p, struct notice *m)
 	mutex_unlock(&p->kvm->slots_lock);
 	if (ret)
 		return ret;
-	if (add) {
-		p->added++;
-	} else {
+	if (!add) {
 		/* Bus removal waited for SRCU readers. All old kicks precede
 		 * this ACK in the FIFO, and the slot cannot be reused until
 		 * the owner has consumed the ACK.
 		 */
 		r->peer = NULL;
-		p->removed++;
 	}
 	m->type = ROUTE_ACK;
 	return queue_control(p, m) ? 0 : -EIO;
@@ -246,8 +242,6 @@ static int receive(struct notify_peer *p, struct notice *m)
 		if (!m->data || !r->ctx || r->key.generation != m->generation ||
 		    eventfd_signal(r->ctx, m->data) != m->data)
 			ret = -ESTALE;
-		else
-			p->received += m->data;
 		spin_unlock(&n->targets);
 		return ret;
 	default:
@@ -287,9 +281,6 @@ static int worker(void *arg)
 			ret = receive(p, &m);
 			if (ret)
 				break;
-		} else if (m.type == ROUTE_KICK) {
-			p->sent += m.data;
-			p->packets++;
 		}
 	}
 	if (ret && !READ_ONCE(p->stopping)) {
@@ -429,9 +420,6 @@ static void stop_peers(struct gvm_notify *n)
 			kthread_stop(p->tx);
 			put_task_struct(p->tx);
 		}
-		pr_info("kvm-gvm: notify peer=%d transport=%s added=%llu removed=%llu sent=%llu received=%llu packets=%llu\n",
-			i, p->channel.rdma ? "rdma" : "tcp", p->added, p->removed,
-			p->sent, p->received, p->packets);
 		gvm_channel_release(&p->channel);
 	}
 }

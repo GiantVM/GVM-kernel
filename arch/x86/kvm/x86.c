@@ -287,9 +287,6 @@ const struct _kvm_stats_desc kvm_vcpu_stats_desc[] = {
 	STATS_DESC_COUNTER(VCPU, io_exits),
 	STATS_DESC_COUNTER(VCPU, mmio_exits),
 	STATS_DESC_COUNTER(VCPU, insn_fetch),
-	STATS_DESC_COUNTER(VCPU, gvm_ipi_local),
-	STATS_DESC_COUNTER(VCPU, gvm_ipi_local_fast),
-	STATS_DESC_COUNTER(VCPU, gvm_ipi_forward),
 	STATS_DESC_COUNTER(VCPU, signal_exits),
 	STATS_DESC_COUNTER(VCPU, irq_window_exits),
 	STATS_DESC_COUNTER(VCPU, nmi_window_exits),
@@ -2205,7 +2202,6 @@ static int handle_fastpath_set_x2apic_icr_irqoff(struct kvm_vcpu *vcpu, u64 data
 		    ((u32)(data >> 32) == X2APIC_BROADCAST) ||
 		    !kvm_gvm_ipi_targets_local(vcpu->arch.apic, data))
 			return 1;
-		++vcpu->stat.gvm_ipi_local_fast;
 		return kvm_x2apic_icr_write(vcpu->arch.apic, data);
 	}
 
@@ -5140,7 +5136,6 @@ static int kvm_vcpu_ioctl_interrupt(struct kvm_vcpu *vcpu,
 		kvm_make_request(KVM_REQ_EVENT, vcpu);
 		return 0;
 	}
-	// printk("irqchip model is ON/OFF");
 	/*
 	 * With in-kernel LAPIC, we only use this to inject EXTINT, so
 	 * fail for in-kernel 8259.
@@ -6862,7 +6857,6 @@ int kvm_arch_pm_notifier(struct kvm *kvm, unsigned long state)
 
 static int kvm_vm_ioctl_get_clock(struct kvm *kvm, void __user *argp)
 {
-	printk("KVM_GET_CLOCK\n");
 	struct kvm_clock_data data = { 0 };
 
 	get_kvmclock(kvm, &data);
@@ -9237,10 +9231,8 @@ restart:
 	if (r == EMULATION_INTERCEPTED)
 		return 1;
 	
-	if (r == 3) {
-		printk("dsm send ipi\n x86_emulate_instruction 9069\n");
+	if (r == 3)
 		return 0;
-	}
 
 	if (r == EMULATION_FAILED) {
 		if (reexecute_instruction(vcpu, cr2_or_gpa, emulation_type))
@@ -9896,11 +9888,7 @@ static int __kvm_emulate_halt(struct kvm_vcpu *vcpu, int state, int reason)
 	 */
 	++vcpu->stat.halt_exits;
 	if (lapic_in_kernel(vcpu)) {
-		// if (vcpu->vcpu_id > 1)
-		// 	printk("gvmdebug idx %d apic_base before %llu rip  %lx\n", vcpu->vcpu_id, vcpu->arch.apic_base, kvm_rip_read(vcpu));
 		vcpu->arch.mp_state = state;
-		// if (vcpu->vcpu_id > 1)
-		// 	printk("idx %d apic_base %llu rip  %lx\n", vcpu->vcpu_id, vcpu->arch.apic_base, kvm_rip_read(vcpu));
 		return 1;
 	} else {
 		vcpu->run->exit_reason = reason;
@@ -10762,9 +10750,6 @@ EXPORT_SYMBOL_GPL(__kvm_request_immediate_exit);
  */
 static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 {
-	// if (vcpu->vcpu_id > 1) {
-	// 	printk("vcpu_enter_guest: vcpu_id=%d mp_state %d\n", vcpu->vcpu_id, vcpu->arch.mp_state);
-	// }
 
 	int r;
 	bool req_int_win =
@@ -11053,58 +11038,15 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
 		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
 			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
 		
-		// if (vcpu->vcpu_id > 0) {
-		// 	printk("fast_path enter vcpu_id=%d kvm_vcpu_run rip %lx rsp %lx\n", vcpu->vcpu_id, kvm_rip_read(vcpu), vcpu->arch.regs[VCPU_REGS_RSP]);
-		// }
 
 		exit_fastpath = static_call(kvm_x86_vcpu_run)(vcpu);
 
-		// if (vcpu->vcpu_id > 0) {
-		// 	printk("fast_path exit vcpu_id=%d kvm_vcpu_run rip %lx rsp %lx\n", vcpu->vcpu_id, kvm_rip_read(vcpu), vcpu->arch.regs[VCPU_REGS_RSP]);
-		// }
 
-		// if (kvm_rip_read(vcpu) == 0x99ff2 || kvm_rip_read(vcpu) == 0x99ff5) {
-		// 	unsigned char insn[20];
-		// 	int read_guest_ret;
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x99ff2, insn, 3);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x99ff2, read_guest_ret);
-		// 	printk("vcpu_id=%d: 99ff2: %02x %02x %02x\n", 
-		// 			vcpu->vcpu_id, insn[0], insn[1], insn[2]);
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x99ff5, insn, 11);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x99ff5, read_guest_ret);
-		// 	printk("vcpu_id=%d: 99ff5: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", 
-		// 			vcpu->vcpu_id, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5], insn[6], insn[7], insn[8], insn[9], insn[10]);
 
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x9c000, insn, 16);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x9c000, read_guest_ret);
-		// 	printk("vcpu_id=%d: 9c000: %02x %02x %02x %02x %02x %02x %02x %02x "
-		// 			"%02x %02x %02x %02x %02x %02x %02x %02x\n", vcpu->vcpu_id, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
-		// 			insn[6], insn[7], insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
 
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x3201000, insn, 16);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x3201000, read_guest_ret);
-		// 	printk("vcpu_id=%d: 3201000: %02x %02x %02x %02x %02x %02x %02x %02x "
-		// 			"%02x %02x %02x %02x %02x %02x %02x %02x\n", vcpu->vcpu_id, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
-		// 			insn[6], insn[7], insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
 
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x3202000, insn, 16);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x3202000, read_guest_ret);
-		// 	printk("vcpu_id=%d: 3202000: %02x %02x %02x %02x %02x %02x %02x %02x "
-		// 			"%02x %02x %02x %02x %02x %02x %02x %02x\n", vcpu->vcpu_id, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
-		// 			insn[6], insn[7], insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
 
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x3203000, insn, 16);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x3203000, read_guest_ret);
-		// 	printk("vcpu_id=%d: 3203000: %02x %02x %02x %02x %02x %02x %02x %02x "
-		// 			"%02x %02x %02x %02x %02x %02x %02x %02x\n", vcpu->vcpu_id, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
-		// 			insn[6], insn[7], insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
 
-		// 	read_guest_ret = kvm_read_guest(vcpu->kvm, 0x3203000 + 0x99*8, insn, 16);
-		// 	printk("vcpu_id=%d, kvm_read_guest(@0x%x) = %d\n", vcpu->vcpu_id, 0x3203000 + 0x99*8, read_guest_ret);
-		// 	printk("vcpu_id=%d: %x: %02x %02x %02x %02x %02x %02x %02x %02x "
-		// 			"%02x %02x %02x %02x %02x %02x %02x %02x\n", vcpu->vcpu_id, 0x3203000 + 0x99*8, insn[0], insn[1], insn[2], insn[3], insn[4], insn[5],
-		// 			insn[6], insn[7], insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
-		// }
 
 		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
 			break;
@@ -11220,16 +11162,10 @@ out:
 /* Called within kvm->srcu read side.  */
 static inline int vcpu_block(struct kvm_vcpu *vcpu)
 {
-	// if (vcpu->vcpu_id > 1) {
-	// printk("vcpu_block id %d block state %d, halted %d\n", vcpu->vcpu_id, vcpu->arch.mp_state, !vcpu->arch.apf.halted);
-	// }
 
 	bool hv_timer;
 
 	if (!kvm_arch_vcpu_runnable(vcpu)) {
-		// if (vcpu->vcpu_id > 1) {
-			// printk("vcpu_block not runnable %d\n", vcpu->vcpu_id);
-		// }
 		/*
 		 * Switch to the software timer before halt-polling/blocking as
 		 * the guest's timer may be a break event for the vCPU, and the
@@ -11243,15 +11179,9 @@ static inline int vcpu_block(struct kvm_vcpu *vcpu)
 
 		kvm_vcpu_srcu_read_unlock(vcpu);
 		if (vcpu->arch.mp_state == KVM_MP_STATE_HALTED) {
-			// if (vcpu->vcpu_id > 1) {
-				// printk("vcpu_block enter kvm_vcpu_halt %d\n", vcpu->vcpu_id);
-			// }
 			kvm_vcpu_halt(vcpu);
 		}
 		else {
-			// if (vcpu->vcpu_id > 1) {
-				// printk("vcpu_block enter kvm_vcpu_block %d\n", vcpu->vcpu_id);
-			// }
 			kvm_vcpu_block(vcpu);
 		}
 		kvm_vcpu_srcu_read_lock(vcpu);
@@ -11282,9 +11212,6 @@ static inline int vcpu_block(struct kvm_vcpu *vcpu)
 	if (kvm_apic_accept_events(vcpu) < 0)
 		return 0;
 
-	// if (vcpu->vcpu_id > 1) {
-		// printk("vcpu_block enter switch %d\n", vcpu->vcpu_id);
-	// }
 	switch(vcpu->arch.mp_state) {
 	case KVM_MP_STATE_HALTED:
 	case KVM_MP_STATE_AP_RESET_HOLD:
@@ -11491,7 +11418,6 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 	struct kvm_run *kvm_run = vcpu->run;
 	int r;
 
-	// printk("x86 kvm_run prepare\n");
 	/* Monotonic; QEMU parks remote vCPUs without ever issuing KVM_RUN. */
 	if (!READ_ONCE(vcpu->arch.gvm_runs_here) && kvm_gvm_active(vcpu->kvm))
 		WRITE_ONCE(vcpu->arch.gvm_runs_here, true);
@@ -11535,9 +11461,6 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		goto out;
 	}
 
-	// if (vcpu->vcpu_id > 1) {
-	// 	printk("vcpu[%d] start run\n",vcpu->vcpu_id);
-	// }
 
 	if ((kvm_run->kvm_valid_regs & ~KVM_SYNC_X86_VALID_FIELDS) ||
 	    (kvm_run->kvm_dirty_regs & ~KVM_SYNC_X86_VALID_FIELDS)) {

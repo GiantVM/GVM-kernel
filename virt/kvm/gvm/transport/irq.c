@@ -22,8 +22,10 @@ static int gvm_irq_enqueue(struct irq_peer *p, struct irq_msg *m)
 {
 	if (READ_ONCE(p->stopping))
 		return -ESHUTDOWN;
-	if (READ_ONCE(p->failed) ||
-	    !kfifo_in_spinlocked(&p->queue, m, 1, &p->lock)) {
+	if (READ_ONCE(p->failed))
+		return -EIO;
+	if (!kfifo_in_spinlocked(&p->queue, m, 1, &p->lock)) {
+		pr_err_ratelimited("kvm-gvm: IRQ queue to node %d full\n", p->id);
 		gvm_irq_fail(p);
 		return -EIO;
 	}
@@ -68,6 +70,7 @@ int gvm_irq_call(struct gvm_irq_router *r, u32 node, struct irq_msg *m,
 	reinit_completion(&p->done);
 	ret = gvm_irq_enqueue(p, m);
 	if (!ret && !wait_for_completion_timeout(&p->done, timeout)) {
+		pr_err_ratelimited("kvm-gvm: IRQ RPC to node %d timed out\n", p->id);
 		gvm_irq_fail(p);
 		ret = -ETIMEDOUT;
 	}
@@ -120,10 +123,7 @@ static int irq_worker(void *arg)
 		ret = gvm_channel_transfer(&p->channel, &m, sizeof(m), tx);
 		if (ret)
 			break;
-		if (tx) {
-			p->sent++;
-		} else {
-			p->received++;
+		if (!tx) {
 			ret = gvm_irq_receive(p, &m);
 			if (ret)
 				break;
@@ -165,13 +165,7 @@ static void release_links(struct gvm_irq_router *r)
 			kthread_stop(p->tx);
 			put_task_struct(p->tx);
 		}
-		if (p->sent || p->received)
-			pr_info("kvm-gvm: IRQ peer=%d transport=%s sent=%llu received=%llu\n",
-				p->id, p->channel.rdma ? "rdma" : "tcp", p->sent, p->received);
 		gvm_channel_release(&p->channel);
-		if (p->base_updates)
-			pr_info("kvm-gvm: APIC base peer=%d applied=%llu\n",
-				p->id, p->base_updates);
 		kfifo_free(&p->queue);
 	}
 }

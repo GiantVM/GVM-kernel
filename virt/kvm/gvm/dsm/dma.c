@@ -42,7 +42,6 @@ static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 	if (!kvm->arch.dsm_enabled)
 		return -EINVAL;
 
-	dsm_debug_v("hva %lx, length %lu, write %d\n", host_virt_addr, length, write);
 	idx = srcu_read_lock(&kvm->srcu);
 
 	vfn_end = ((host_virt_addr + length - 1) >> PAGE_SHIFT) + 1;
@@ -57,7 +56,7 @@ static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 
 		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		for (i = 0; i < npages; i++) {
-			dsm_lock(kvm, slot, vfn + i,NULL);
+			dsm_lock(slot, vfn + i);
 		}
 
 		for (i = 0; i < npages; i += gfn_npages) {
@@ -101,7 +100,7 @@ do_memcpy:
 out_unlock:
 		for (i = 0; i < npages; i++) {
 			dsm_unlock_fast_path(slot, vfn + i, false);
-			dsm_unlock(kvm, slot, vfn + i,NULL);
+			dsm_unlock(slot, vfn + i);
 		}
 		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		if (ret < 0)
@@ -128,7 +127,6 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 	if (!kvm->arch.dsm_enabled)
 		return -EINVAL;
 
-	dsm_debug_v("hva %lx, length %lu, write %d unpin %d\n", host_virt_addr, length, write, unpin);
 	idx = srcu_read_lock(&kvm->srcu);
 
 	vfn_end = ((host_virt_addr + length - 1) >> PAGE_SHIFT) + 1;
@@ -156,7 +154,7 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 
 		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		for (i = 0; i < npages; i++) {
-			dsm_lock(kvm, slot, vfn + i,NULL);
+			dsm_lock(slot, vfn + i);
 		}
 
 		for (i = 0; i < npages; i += gfn_npages) {
@@ -190,7 +188,7 @@ int kvm_dsm_mempin(struct kvm *kvm, unsigned long host_virt_addr,
 out_unlock:
 		for (i = 0; i < npages; i++) {
 			dsm_unlock_fast_path(slot, vfn + i, false);
-			dsm_unlock(kvm, slot, vfn + i,NULL);
+			dsm_unlock(slot, vfn + i);
 		}
 		mutex_unlock(&kvm->arch.gvm->dsm_lock);
 		if (ret < 0)

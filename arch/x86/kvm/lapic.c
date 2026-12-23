@@ -891,8 +891,6 @@ int kvm_pv_send_ipi(struct kvm *kvm, unsigned long ipi_bitmap_low,
 static int pv_eoi_put_user(struct kvm_vcpu *vcpu, u8 val)
 {
 
-	// return kvm_write_guest_cached(vcpu->kvm, &vcpu->arch.pv_eoi.data, &val,
-	// 			      sizeof(val));
 	struct kvm_memory_slot *slot;
 	gfn_t gfn = vcpu->arch.pv_eoi.data.gpa >> PAGE_SHIFT;
 	int ret;
@@ -909,8 +907,6 @@ static int pv_eoi_put_user(struct kvm_vcpu *vcpu, u8 val)
 static int pv_eoi_get_user(struct kvm_vcpu *vcpu, u8 *val)
 {
 
-	// return kvm_read_guest_cached(vcpu->kvm, &vcpu->arch.pv_eoi.data, val,
-	// 			      sizeof(*val));
 	struct kvm_memory_slot *slot;
 	gfn_t gfn = vcpu->arch.pv_eoi.data.gpa >> PAGE_SHIFT;
 	int ret;
@@ -1382,7 +1378,6 @@ static int __apic_accept_irq(struct kvm_lapic *apic, int delivery_mode,
 
 	case APIC_DM_INIT:
 		if (!trig_mode || level) {
-			printk("APIC_DM_INIT kvm[%d] vcpu: %d\n", vcpu->kvm->arch.dsm_id ,vcpu->vcpu_id);
 			result = 1;
 			/* assumes that there are only KVM_APIC_INIT/SIPI */
 			apic->pending_events = (1UL << KVM_APIC_INIT);
@@ -1392,7 +1387,6 @@ static int __apic_accept_irq(struct kvm_lapic *apic, int delivery_mode,
 		break;
 
 	case APIC_DM_STARTUP:
-		printk("APIC_DM_STARTUP kvm[%d] vcpu: %d\n", vcpu->kvm->arch.dsm_id, vcpu->vcpu_id);
 		result = 1;
 		apic->sipi_vector = vector;
 		/* make sure sipi_vector is visible for the receiver */
@@ -2371,21 +2365,6 @@ int kvm_lapic_reg_write_remote(struct kvm_lapic *apic, u32 reg, u32 val, u32 des
 
 		/* No delay here, so we always clear the pending bit */
 		val &= ~APIC_ICR_BUSY;
-		// int dest;
-		// u32 icr_high = kvm_lapic_get_reg(apic, APIC_ICR2);
-		// if (apic_x2apic_mode(apic))
-		// 	dest = icr_high;
-		// else
-		// 	dest = GET_XAPIC_DEST_FIELD(icr_high);
-		// if (dest_id == dest) {
-		// 	kvm_apic_send_ipi(apic, val, icr_high);
-		// 	printk(KERN_DEBUG "kvm_lapic_reg_write_remote: ICR write to dest %x accepted\n", dest);
-		// }
-		// else {
-		// 	kvm_apic_send_ipi_remote(apic, val, icr_high,dest_id);
-		// 	printk(KERN_DEBUG "kvm_lapic_reg_write_remote: ICR write to dest %x ignored, expected %x\n", dest, dest_id);
-		// }
-		// kvm_apic_send_ipi_remote(apic, val, kvm_lapic_get_reg(apic, APIC_ICR2),dest_id);
 		kvm_apic_send_ipi(apic, val, kvm_lapic_get_reg(apic, APIC_ICR2));
 		kvm_lapic_set_reg(apic, APIC_ICR, val);
 		break;
@@ -2680,7 +2659,7 @@ static int apic_mmio_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
         
         kvm_make_request(KVM_REQ_DSM_IRQ_FORWARD, vcpu);
         
-        return 0;  // 都退出
+        return 0;
     }
 	kvm_lapic_reg_write(apic, offset & 0xff0, val);
 	return 0;
@@ -3457,11 +3436,8 @@ static int kvm_lapic_msr_write(struct kvm_lapic *apic, u32 reg, u64 data)
 			struct kvm_run *run = apic->vcpu->run;
 
 			/* Already delivered above; peers would only touch parked copies. */
-			if (kvm_gvm_ipi_targets_local(apic, data)) {
-				++apic->vcpu->stat.gvm_ipi_local;
+			if (kvm_gvm_ipi_targets_local(apic, data))
 				return ret;
-			}
-			++apic->vcpu->stat.gvm_ipi_forward;
 			run->exit_reason = KVM_EXIT_DSM_X2_ICR;
 			run->x2apic.id = apic->vcpu->vcpu_id;
 			run->x2apic.data = data;
@@ -3479,12 +3455,6 @@ static int kvm_lapic_msr_write(struct kvm_lapic *apic, u32 reg, u64 data)
 	if (data >> 32)
 		return 1;
 
-	// apic->vcpu->run->exit_reason = KVM_EXIT_DSM_SEND_IRQ;
-	// apic->vcpu->run->lapic_irq.id = apic->vcpu->vcpu_id;
-	// apic->vcpu->run->lapic_irq.val = reg;
-	// apic->vcpu->run->lapic_irq.val2 = (u32)data;
-	// printk("kvm_lapic_msr_write: vcpu %d reg 0x%x val 0x%x, we set exit reason\n",
-	//        apic->vcpu->vcpu_id, reg, data);
 
 
 	return kvm_lapic_reg_write(apic, reg, (u32)data);
@@ -3581,22 +3551,16 @@ int kvm_apic_accept_events(struct kvm_vcpu *vcpu)
 	 */
 	if (!kvm_apic_init_sipi_allowed(vcpu)) {
 		WARN_ON_ONCE(vcpu->arch.mp_state == KVM_MP_STATE_INIT_RECEIVED);
-		printk("Dropping INIT/SIPI kvm %d vcpu %d \n", vcpu->kvm->arch.dsm_id, vcpu->vcpu_id);
 		clear_bit(KVM_APIC_SIPI, &apic->pending_events);
 		return 0;
 	}
 
 	if (test_and_clear_bit(KVM_APIC_INIT, &apic->pending_events)) {
 		kvm_vcpu_reset(vcpu, true);
-		if (kvm_vcpu_is_bsp(apic->vcpu)) {
+		if (kvm_vcpu_is_bsp(apic->vcpu))
 			vcpu->arch.mp_state = KVM_MP_STATE_RUNNABLE;
-			printk("BSP_INIT kvm %d vcpu %d mp_state %d\n", vcpu->kvm->arch.dsm_id, vcpu->vcpu_id, vcpu->arch.mp_state);
-		}
-		else 
-		{
+		else
 			vcpu->arch.mp_state = KVM_MP_STATE_INIT_RECEIVED;
-			printk("AP_INIT kvm %d vcpu %d mp_state %d\n", vcpu->kvm->arch.dsm_id, vcpu->vcpu_id, vcpu->arch.mp_state);
-		}
 	}
 
 	if (test_and_clear_bit(KVM_APIC_SIPI, &apic->pending_events)) {
@@ -3606,10 +3570,6 @@ int kvm_apic_accept_events(struct kvm_vcpu *vcpu)
 			sipi_vector = apic->sipi_vector;
 			static_call(kvm_x86_vcpu_deliver_sipi_vector)(vcpu, sipi_vector);
 			vcpu->arch.mp_state = KVM_MP_STATE_RUNNABLE;
-			struct kvm_segment cs;
-			kvm_get_segment(vcpu, &cs, VCPU_SREG_CS);
-			printk("AP_SIPI kvm %d vcpu %d mp_state %d rip %lx cs.base %llx cs.selector %x\n", 
-					vcpu->kvm->arch.dsm_id, vcpu->vcpu_id, vcpu->arch.mp_state, kvm_rip_read(vcpu), cs.base, cs.selector);
 		}
 	}
 	return 0;

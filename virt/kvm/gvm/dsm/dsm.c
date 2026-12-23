@@ -21,10 +21,6 @@
 #include <linux/moduleparam.h>
 #include <linux/mmu_context.h>
 
-#ifdef KVM_DSM_DEBUG
-bool kvm_dsm_dbg_verbose = 0;
-#endif
-
 /* Sized at connection creation; changing this requires reloading kvm-gvm. */
 static unsigned int dsm_conn_threads = 16;
 
@@ -60,7 +56,6 @@ static int __kvm_dsm_acquire_page(struct kvm *kvm,
 	hfn_t vfn;
 	int dsm_access;
 
-
 	if (!kvm->arch.dsm_enabled)
 		return GVM_ACCESS_WRITE;
 
@@ -77,11 +72,11 @@ static int __kvm_dsm_acquire_page(struct kvm *kvm,
 	if (!hvaslot)
 		return -EFAULT;
 
-	dsm_lock(kvm, hvaslot, vfn, NULL);
+	dsm_lock(hvaslot, vfn);
 
 	dsm_access = kvm_dsm_page_fault(kvm, slot, gfn, slot->as_id, write);
 	if (dsm_access < 0) {
-		dsm_unlock(kvm, hvaslot, vfn, NULL);
+		dsm_unlock(hvaslot, vfn);
 	}
 	return dsm_access;
 }
@@ -129,7 +124,7 @@ void kvm_dsm_release_page(struct kvm *kvm, struct kvm_memory_slot *slot,
 		return;
 
 	dsm_unlock_fast_path(hvaslot, vfn, false);
-	dsm_unlock(kvm, hvaslot, vfn, NULL);
+	dsm_unlock(hvaslot, vfn);
 }
 
 void kvm_dsm_vcpu_release_page(struct kvm_vcpu *vcpu,
@@ -145,7 +140,6 @@ int kvm_dsm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
 	int ret = GVM_ACCESS_WRITE;
-
 
 	memslots = __kvm_memslots(kvm, 0);
 	if (slots)
@@ -213,7 +207,6 @@ void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 	struct kvm_memory_slot *slot;
 	gfn_t gfn, gfn_end = (gpa + len - 1) >> PAGE_SHIFT;
 
-
 	BUG_ON(!slots);
 	for (gfn = gpa >> PAGE_SHIFT; gfn <= gfn_end; gfn++) {
 		slot = __gfn_to_memslot(slots, gfn);
@@ -265,10 +258,6 @@ static int kvm_dsm_threadfn(void *data)
 	if (ret < 0)
 		return ret;
 
-	dsm_debug_v("kvm[%d] started dsm server on %s:%s\n", kvm->arch.dsm_id,
-			addr.host, addr.port);
-	printk("kvm[%d] started dsm server on %s:%s\n", kvm->arch.dsm_id,
-			addr.host, addr.port);
 	count = 0;
 	while (1) {
 		if (kthread_should_stop()) {
@@ -287,8 +276,6 @@ static int kvm_dsm_threadfn(void *data)
 			ret = -ENOMEM;
 			goto out_accept_sock;
 		}
-		pr_info("kvm-dsm: node-%d accepted connection, handlers=%u\n",
-			kvm->arch.dsm_id, dsm_conn_threads);
 		conn->kvm = kvm;
 		conn->sock = accept_sock;
 		/* Include partial pools in the normal shutdown/unwind path. */
@@ -347,17 +334,11 @@ out_listen_sock:
 
 	kvm->arch.gvm->dsm_network_ops->release(listen_sock);
 
-	kvm_dsm_report_profile(kvm);
-	clean_couter();
-// printk("544 ,%d\n",ret);
 	return ret;
 }
 
 static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
-// without qemu test
-// int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 {
-	// printk("kvm_dsm_init");/
 	int ret = 0;
 	struct task_struct *thread;
 	int i;
@@ -371,9 +352,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 		return -EBUSY;
 	if (kvm->arch.dsm_enabled)
 		return ret;
-
-	dsm_debug("Enable kvm dsm mode, this kvm instance will be node-%u\n",
-			params->dsm_id);
 
 	if (!kvm->arch.gvm->dsm_transport)
 		kvm->arch.gvm->dsm_transport = kvm_dsm_network_ops(KVM_DSM_TRANSPORT_RDMA) ?
@@ -416,9 +394,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 
 	mutex_init(&kvm->arch.gvm->conn_init_lock);
 
-	pr_info("kvm-dsm: node %u method=%s\n", params->dsm_id,
-		kvm->arch.gvm->dsm_transport == KVM_DSM_TRANSPORT_TCP ? "tcp" : "rdma");
-
 	kvm->arch.gvm->dsm_conn_socks = kzalloc(DSM_MAX_INSTANCES * 2 *
 			sizeof(kconnection_t *), GFP_KERNEL);
 	if (kvm->arch.gvm->dsm_conn_socks == NULL) {
@@ -445,7 +420,6 @@ static int kvm_dsm_init(struct kvm *kvm, struct kvm_dsm_params *params)
 	kvm->arch.dsm_id = params->dsm_id;
 	thread = kthread_create(kvm_dsm_threadfn, (void *)kvm, "kvm-dsm/%d",
 			kvm->arch.dsm_id);
-// printk("kvm_dsm_init 628, %d\n",ret);
 	if (IS_ERR(thread)) {
 
 		printk(KERN_ERR "kvm-dsm: failed to start kernel thread for dsm server\n");
@@ -473,7 +447,6 @@ out_free_cluster_iplist:
 	kvm->arch.gvm->cluster_iplist = NULL;
 	kvm->arch.gvm->cluster_iplist_len = 0;
 	kfree(user_cluster_iplist);
-// printk("kvm_dsm_init 647\n");
 	return ret;
 }
 
@@ -483,7 +456,6 @@ void kvm_dsm_stop(struct kvm *kvm)
 	int ret;
 
 	if (thread) {
-		printk(KERN_INFO "kvm-dsm: node-%d stopping dsm server\n", kvm->arch.dsm_id);
 		WRITE_ONCE(kvm->arch.gvm->dsm_stopped, true);
 		smp_mb();
 		send_sig(SIGKILL, thread, 1);
@@ -525,30 +497,7 @@ void kvm_dsm_free(struct kvm *kvm)
 int kvm_dsm_page_fault(struct kvm *kvm, struct kvm_memory_slot *memslot,
 		gfn_t gfn, u8 as_id, int write)
 {
-	int ret;
-	// printk("kvm_dsm_page_fault");
-#ifdef KVM_DSM_PF_PROFILE
-	struct timespec64 ts;
-	ulong start;
-	
-	ktime_get_real_ts64(&ts);
-	start = ts.tv_sec * 1000 * 1000 + ts.tv_nsec / 1000;
-#endif
-
-#ifdef IVY_KVM_DSM
-	// struct kvm_dsm_memory_slot *slot;
-	// slot = gfn_to_hvaslot(kvm, memslot, gfn);
-	ret = ivy_kvm_dsm_page_fault(kvm, memslot, gfn, as_id, write);
-	// printk("ivy_page_fault_handle: gfn %llx , dsm_access %d,dsm_memslot_base_vfn %llx,memslot_base_gfn %llx\n"
-		// ,gfn,ret,slot->base_vfn,memslot->base_gfn);
-#endif
-
-#ifdef KVM_DSM_PF_PROFILE
-	ktime_get_real_ts64(&ts);
-	kvm->arch.gvm->total_tx_latency += ts.tv_sec * 1000 * 1000 + ts.tv_nsec / 1000
-		- start;
-#endif
-	return ret;
+	return ivy_kvm_dsm_page_fault(kvm, memslot, gfn, as_id, write);
 }
 
 long kvm_vm_ioctl_dsm(struct kvm *kvm, unsigned ioctl,

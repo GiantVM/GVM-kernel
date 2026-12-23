@@ -788,7 +788,6 @@ static void kvm_mmu_page_set_access(struct kvm_mmu_page *sp, int index,
 				    unsigned int access)
 {
 	gfn_t gfn = kvm_mmu_page_get_gfn(sp, index);
-// printk("kvm_mmu_page_set_access call translation");
 	kvm_mmu_page_set_translation(sp, index, gfn, access);
 }
 
@@ -1066,20 +1065,15 @@ static bool kvm_zap_all_rmap_sptes(struct kvm *kvm,
 {
 	struct pte_list_desc *desc, *next;
 	int i;
-	// printk("kvm_zap_all_rmap_sptes call 1069");
 	if (!rmap_head->val){
-		// printk("kvm_zap_all_rmap_sptes call 1071");
 		return false;
 	}
 
 	if (!(rmap_head->val & 1)) {
-		// printk("kvm_zap_all_rmap_sptes call 1074");
 		mmu_spte_clear_track_bits(kvm, (u64 *)rmap_head->val);
 		goto out;
 	}
-// printk("kvm_zap_all_rmap_sptes call 1077");
 	desc = (struct pte_list_desc *)(rmap_head->val & ~1ul);
-// printk("kvm_zap_all_rmap_sptes call 1079");
 	for (; desc; desc = next) {
 		for (i = 0; i < desc->spte_count; i++)
 			mmu_spte_clear_track_bits(kvm, desc->sptes[i]);
@@ -1680,7 +1674,6 @@ static void __rmap_add(struct kvm *kvm,
 	int rmap_count;
 
 	sp = sptep_to_sp(spte);
-// printk("__rmap_add call translation");
 	kvm_mmu_page_set_translation(sp, spte_index(spte), gfn, access);
 	kvm_update_page_stats(kvm, sp->role.level, 1);
 
@@ -2984,7 +2977,6 @@ static int mmu_set_spte(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
 		flush |= mmu_spte_update(sptep, spte);
 		trace_kvm_mmu_set_spte(level, gfn, sptep);
 	}
-// printk("mmu_set_spte 2975");
 	if (wrprot) {
 		if (write_fault)
 			ret = RET_PF_EMULATE;
@@ -2995,7 +2987,6 @@ static int mmu_set_spte(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
 
 	if (!was_rmapped) {
 		WARN_ON_ONCE(ret == RET_PF_SPURIOUS);
-// printk("mmu_set_spte 2987");
 		rmap_add(vcpu, slot, sptep, gfn, pte_access);
 	} else {
 		/* Already rmapped but the pte_access bits may have changed. */
@@ -3289,13 +3280,11 @@ static int direct_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int ds
 		base_gfn = gfn_round_for_level(fault->gfn, it.level);
 		if (it.level == fault->goal_level)
 			break;
-		// if (!is_shadow_present_pte(*it.sptep)) {
 		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, base_gfn, true, ACC_ALL);
 		if (sp == ERR_PTR(-EEXIST))
 			continue;
 
 		link_shadow_page(vcpu, it.sptep, sp);
-		// }
 		if (fault->huge_page_disallowed)
 			account_nx_huge_page(vcpu->kvm, sp,
 					     fault->req_level >= it.level);
@@ -3303,7 +3292,6 @@ static int direct_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault,int ds
 
 	if (WARN_ON_ONCE(it.level != fault->goal_level))
 		return -EFAULT;
-// printk("direct_map 3291,%d",dsm_access);
 	ret = mmu_set_spte(vcpu, fault->slot, it.sptep, dsm_access,
 			   base_gfn, fault->pfn, fault);
 	if (ret == RET_PF_SPURIOUS)
@@ -4468,7 +4456,6 @@ static unsigned int gvm_spte_access(enum gvm_access access)
 static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 {
 	int r, dsm_access;
-	// printk("4407\n");
 	/* Dummy roots are used only for shadowing bad guest roots. */
 	if (WARN_ON_ONCE(kvm_mmu_is_dummy_root(vcpu->arch.mmu->root.hpa)))
 		return RET_PF_RETRY;
@@ -4489,17 +4476,11 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 		return r;
 
 	r = RET_PF_RETRY;
-	// int write = fault->error_code & PFERR_WRITE_MASK;
 	dsm_access = kvm_gvm_vcpu_acquire_page(vcpu, &fault->slot, fault->gfn, fault->write);
-	// printk("gvmdebug vcpu %d page fault at gpa_addr 0x%llx, gfn 0x%llx, dsm_access %d\n",vcpu->vcpu_id, fault->addr, fault->gfn, dsm_access);
 	if (dsm_access < 0) {
 		kvm_release_pfn_clean(fault->pfn);
 		return dsm_access == -EAGAIN ? RET_PF_RETRY : dsm_access;
 	}
-	// if (fault->gfn == 0)
-		// printk("gvmdebug dsm_access is %d\n",dsm_access);
-
-	
 
 	write_lock(&vcpu->kvm->mmu_lock);
 
@@ -4511,11 +4492,6 @@ static int direct_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault
 		goto out_unlock;
 
 	r = direct_map(vcpu, fault, gvm_spte_access(dsm_access));
-	write_unlock(&vcpu->kvm->mmu_lock);
-	kvm_gvm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
-	/* Drop the reference taken by kvm_faultin_pfn(). */
-	kvm_release_pfn_clean(fault->pfn);
-	return r;
 out_unlock:
 	write_unlock(&vcpu->kvm->mmu_lock);
 	kvm_gvm_vcpu_release_page(vcpu, fault->slot, fault->gfn);
@@ -4528,7 +4504,6 @@ static int nonpaging_page_fault(struct kvm_vcpu *vcpu,
 {
 	/* This path builds a PAE pagetable, we can map 2mb pages at maximum. */
 	fault->max_level = PG_LEVEL_2M;
-	// int dsm_access;
 	return direct_page_fault_2M(vcpu, fault);
 }
 

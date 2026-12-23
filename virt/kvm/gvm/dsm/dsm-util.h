@@ -4,7 +4,6 @@
 #include <linux/kvm_host.h>
 #include "gvm-types.h"
 #include <linux/bitfield.h>
-#include <linux/jhash.h>
 #include <linux/net.h>
 
 #ifdef IVY_KVM_DSM
@@ -47,29 +46,6 @@ static inline gfn_t gvm_encode_gfn(gfn_t gfn, u8 as_id)
 	return GFN_PRESENT_MASK | FIELD_PREP(GFN_AS_MASK, as_id) | (gfn << 1);
 }
 
-#ifdef KVM_DSMPF_DEBUG
-#define dsmpf_debug(fmt, ...) printk(KERN_DEBUG "%s: " fmt,		\
-	__func__, ##__VA_ARGS__)
-#else 
-#define dsmpf_debug(fmt, ...) no_printk(KERN_DEBUG "%s: " fmt,		\
-	__func__, ##__VA_ARGS__)
-#endif
-
-#ifdef KVM_DSM_DEBUG
-extern bool kvm_dsm_dbg_verbose;
-#define dsm_debug(fmt, ...) printk(KERN_DEBUG "%s: " fmt,		\
-		__func__, ##__VA_ARGS__)
-#define dsm_debug_v(fmt, ...) do {					\
-		if (kvm_dsm_dbg_verbose) printk(KERN_DEBUG "%s(%s:%d): " fmt,	\
-		__func__, __FILE__, __LINE__, ##__VA_ARGS__); } while (0)
-#else
-#define dsm_debug(fmt, ...) no_printk(KERN_DEBUG "%s(L%d): " fmt,		\
-		__func__, __LINE__, ##__VA_ARGS__)
-#define dsm_debug_v(fmt, ...) no_printk(KERN_DEBUG "%s: " fmt,		\
-		__func__, ##__VA_ARGS__)
-#endif
-
-
 /* A write grant includes read access. Execution is decided by the MMU. */
 enum gvm_access {
 	GVM_ACCESS_NONE,
@@ -91,12 +67,8 @@ struct kvm_network_ops {
 	int (*send)(kconnection_t *, const char *, size_t, unsigned long,
 			const tx_add_t*);
 	int (*receive)(kconnection_t *, char *, size_t, unsigned long, tx_add_t*);
-	// int (*send)(kconnection_t *, const char *, size_t, unsigned long,
-			// const uint32_t);
-	// int (*receive)(kconnection_t *, char *, unsigned long, uint32_t*);
 	int (*connect)(const char *, const char *, kconnection_t **);
 	int (*listen)(const char *, const char *, kconnection_t **);
-	// int (*accept)(kconnection_t *, kconnection_t **, unsigned long);
 	int (*accept)(kconnection_t *, kconnection_t **, unsigned long);
 	int (*release)(kconnection_t *);
 };
@@ -141,11 +113,6 @@ static inline uint16_t generate_txid(struct kvm *kvm, uint16_t dest_id)
 	} while (r == 0xFF);
 
 	return r;
-}
-
-static inline uint32_t jhash32(const void *s, int n)
-{
-	return jhash(s, n, JHASH_INITVAL);
 }
 
 static inline struct kvm_dsm_memslots *__kvm_hvaslots(struct kvm *kvm)
@@ -205,11 +172,15 @@ vfn_to_hvaslot(struct kvm *kvm, hfn_t vfn)
 }
 
 int get_dsm_address(struct kvm *kvm, int dsm_id, struct dsm_address *addr);
-void dsm_lock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
-void dsm_unlock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,struct kvm_memory_slot *memslot);
-int dsm_trylock(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn);
-int dsm_trylock_timeout(struct kvm *kvm, struct kvm_dsm_memory_slot *slot, hfn_t vfn,
-               int *retry_cnt,struct kvm_memory_slot *memslot);
+static inline void dsm_lock(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+{
+	mutex_lock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+}
+
+static inline void dsm_unlock(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
+{
+	mutex_unlock(&slot->vfn_dsm_state[vfn - slot->base_vfn].lock);
+}
 
 static inline bool dsm_is_pinned(struct kvm_dsm_memory_slot *slot, hfn_t vfn)
 {
@@ -369,13 +340,5 @@ static inline void dsm_unlock_fast_path(struct kvm_dsm_memory_slot *slot,
 	}
 #endif
 }
-
-#ifdef KVM_DSM_PF_PROFILE
-void kvm_dsm_pf_trace(struct kvm *kvm, struct kvm_dsm_memory_slot *slot,
-		hfn_t vfn, bool write, int resp_len);
-void kvm_dsm_report_profile(struct kvm *kvm);
-#endif
-
-
 
 #endif /* KVM_GVM_DSM_UTIL_H */

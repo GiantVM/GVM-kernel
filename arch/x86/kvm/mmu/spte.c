@@ -152,7 +152,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 		spte |= SPTE_TDP_AD_DISABLED;
 	else if (kvm_mmu_page_ad_need_write_protect(sp))
 		spte |= SPTE_TDP_AD_WRPROT_ONLY;
-// printk("make spte 155,%u",pte_access);
 	/*
 	 * For the EPT case, shadow_present_mask is 0 if hardware
 	 * supports exec-only page table entries.  In that case,
@@ -197,7 +196,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	if (host_writable)
 		spte |= shadow_host_writable_mask;
 	else{
-// printk("!host_writable");
 		pte_access &= ~ACC_WRITE_MASK;
 	}
 
@@ -208,7 +206,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	 * DSM mode, all pages are always in DSM_MODIFIED state effectively.
 	 */
 	if (!vcpu->kvm->arch.dsm_enabled){
-		// printk("!vcpu->kvm->arch.dsm_enabled");
 		spte |= shadow_dsm_writable_mask;
 	}
 
@@ -218,7 +215,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	spte |= (u64)pfn << PAGE_SHIFT;
 
 	if (pte_access & ACC_WRITE_MASK) {
-// printk("make spte 219");
 		spte |= PT_WRITABLE_MASK | shadow_mmu_writable_mask | shadow_dsm_writable_mask;
 
 		/*
@@ -246,7 +242,6 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
 	if (pte_access & ACC_WRITE_MASK)
 {
 		spte |= spte_shadow_dirty_mask(spte);
-// printk("make spte 247");
 }
 
 out:
