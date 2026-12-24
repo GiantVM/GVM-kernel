@@ -26,6 +26,10 @@ static int gstage_page_fault(struct kvm_vcpu *vcpu, struct kvm_run *run,
 
 	if (kvm_is_error_hva(hva) ||
 	    (trap->scause == EXC_STORE_GUEST_PAGE_FAULT && !writable)) {
+		/* An implicit KVM read must never recurse into MMIO emulation. */
+		if (!run)
+			return -EFAULT;
+
 		switch (trap->scause) {
 		case EXC_LOAD_GUEST_PAGE_FAULT:
 			return kvm_riscv_vcpu_mmio_load(vcpu, run,
@@ -45,6 +49,23 @@ static int gstage_page_fault(struct kvm_vcpu *vcpu, struct kvm_run *run,
 	if (ret < 0)
 		return ret;
 
+	return 1;
+}
+
+int kvm_riscv_vcpu_unpriv_fault(struct kvm_vcpu *vcpu,
+				struct kvm_cpu_trap *trap)
+{
+	/*
+	 * DSM can revoke a G-stage mapping between a guest exit and KVM's
+	 * HLV/HLVX access. Restore the mapping and re-enter at the same
+	 * PC, before any emulated instruction or SBI side effects.
+	 */
+	if (trap->scause == EXC_LOAD_GUEST_PAGE_FAULT &&
+	    READ_ONCE(vcpu->kvm->arch.dsm_enabled))
+		return gstage_page_fault(vcpu, NULL, trap);
+
+	trap->sepc = vcpu->arch.guest_context.sepc;
+	kvm_riscv_vcpu_trap_redirect(vcpu, trap);
 	return 1;
 }
 
