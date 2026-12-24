@@ -411,17 +411,13 @@ int kvm_riscv_vcpu_virtual_insn(struct kvm_vcpu *vcpu, struct kvm_run *run,
 				struct kvm_cpu_trap *trap)
 {
 	unsigned long insn = trap->stval;
-	struct kvm_cpu_trap utrap = { 0 };
-	struct kvm_cpu_context *ct;
+	int ret;
 
 	if (unlikely(INSN_IS_16BIT(insn))) {
 		if (insn == 0) {
-			ct = &vcpu->arch.guest_context;
-			insn = kvm_riscv_vcpu_unpriv_read(vcpu, true,
-							  ct->sepc,
-							  &utrap);
-			if (utrap.scause)
-				return kvm_riscv_vcpu_unpriv_fault(vcpu, &utrap);
+			ret = kvm_riscv_vcpu_fetch_insn(vcpu, &insn);
+			if (ret)
+				return ret;
 		}
 		if (INSN_IS_16BIT(insn))
 			return truly_illegal_insn(vcpu, run, insn);
@@ -454,8 +450,7 @@ int kvm_riscv_vcpu_mmio_load(struct kvm_vcpu *vcpu, struct kvm_run *run,
 	u8 data_buf[8];
 	unsigned long insn;
 	int shift = 0, len = 0, insn_len = 0;
-	struct kvm_cpu_trap utrap = { 0 };
-	struct kvm_cpu_context *ct = &vcpu->arch.guest_context;
+	int ret;
 
 	/* Determine trapped instruction */
 	if (htinst & 0x1) {
@@ -470,10 +465,9 @@ int kvm_riscv_vcpu_mmio_load(struct kvm_vcpu *vcpu, struct kvm_run *run,
 		 * Bit[0] == 0 implies trapped instruction value is
 		 * zero or special value.
 		 */
-		insn = kvm_riscv_vcpu_unpriv_read(vcpu, true, ct->sepc,
-						  &utrap);
-		if (utrap.scause)
-			return kvm_riscv_vcpu_unpriv_fault(vcpu, &utrap);
+		ret = kvm_riscv_vcpu_fetch_insn(vcpu, &insn);
+		if (ret)
+			return ret;
 		insn_len = INSN_LEN(insn);
 	}
 
@@ -576,8 +570,7 @@ int kvm_riscv_vcpu_mmio_store(struct kvm_vcpu *vcpu, struct kvm_run *run,
 	ulong data;
 	unsigned long insn;
 	int len = 0, insn_len = 0;
-	struct kvm_cpu_trap utrap = { 0 };
-	struct kvm_cpu_context *ct = &vcpu->arch.guest_context;
+	int ret;
 
 	/* Determine trapped instruction */
 	if (htinst & 0x1) {
@@ -592,10 +585,9 @@ int kvm_riscv_vcpu_mmio_store(struct kvm_vcpu *vcpu, struct kvm_run *run,
 		 * Bit[0] == 0 implies trapped instruction value is
 		 * zero or special value.
 		 */
-		insn = kvm_riscv_vcpu_unpriv_read(vcpu, true, ct->sepc,
-						  &utrap);
-		if (utrap.scause)
-			return kvm_riscv_vcpu_unpriv_fault(vcpu, &utrap);
+		ret = kvm_riscv_vcpu_fetch_insn(vcpu, &insn);
+		if (ret)
+			return ret;
 		insn_len = INSN_LEN(insn);
 	}
 
