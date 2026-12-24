@@ -1,3 +1,245 @@
+GiantVM Kernel | LTS
+====================
+
+GiantVM lets one virtual machine use CPUs, memory and I/O devices on
+multiple physical hosts. This tree contains the host side of GiantVM,
+based on Linux 6.6.32 and KVM. Install it on each participating host.
+The guest can boot a standard distribution kernel.
+
+    Project and demos    https://giantvm.github.io/
+    Matching userspace   https://github.com/GiantVM/GVM-qemu/tree/LTS
+    Host build guide     https://giantvm.github.io/build.html
+    Guest preparation    https://giantvm.github.io/prepare.html
+    Launch scripts       https://giantvm.github.io/#launch-x86-ubuntu
+
+Use matching LTS builds on all hosts. Each VM uses one instruction set:
+x86-64, Arm64 or RISC-V 64. Hosts must expose compatible CPU features.
+The kernel and QEMU communicate through GiantVM extensions to the KVM
+API. Record both Git revisions when reproducing a run.
+
+
+How one guest spans two hosts
+-----------------------------
+
+For example, a four-vCPU Linux guest can run as follows:
+
+                   One guest: CPUs 0-3, one physical address space
+                  /                                              \
+    Host 0: QEMU + KVM                             Host 1: QEMU + KVM
+    runs vCPUs 0,1                                 runs vCPUs 2,3
+    owns the boot disk                             can own other devices
+                  \                                              /
+                   kvm-gvm  <------ TCP or RDMA ------>  kvm-gvm
+
+Each QEMU process creates a local KVM VM and describes the same global
+machine. Only the assigned vCPUs run locally. A guest CPU can access a
+page or target an interrupt on another host without knowing its location.
+QEMU also has peer connections for machine setup, device emulation and
+lifecycle events. Normal guest loads and stores do not go through QEMU.
+
+
+Build and load
+--------------
+
+Start with a working host configuration for your machine, including
+its storage, boot, network and platform drivers. Keep the previous
+kernel available in the boot menu. The settings below are additions
+to that configuration. Use 4 KiB host pages for the network DSM path.
+
+    git clone --branch LTS --single-branch https://github.com/GiantVM/GVM-kernel.git
+    cd GVM-kernel
+    cp "/boot/config-$(uname -r)" .config
+
+If your distribution does not provide that file, use the known-good
+board or distribution configuration instead. For a native build:
+
+    scripts/config -e MODULES -e NET -e INET -e VIRTUALIZATION \
+        --set-str LOCALVERSION "-gvm-lts"
+
+Choose the block for this host:
+
+    # x86-64 (Intel)
+    scripts/config -e HIGH_RES_TIMERS -m KVM -m KVM_INTEL
+
+    # x86-64 (AMD)
+    scripts/config -e HIGH_RES_TIMERS -m KVM -m KVM_AMD
+
+    # Arm64
+    scripts/config -d ARM64_16K_PAGES -d ARM64_64K_PAGES -e ARM64_4K_PAGES -e KVM
+
+    # RISC-V 64
+    scripts/config -e MMU -e RISCV_SBI -m KVM
+
+For RDMA, also enable the RDMA stack and the appropriate NIC driver:
+
+    scripts/config -m INFINIBAND -e INFINIBAND_ADDR_TRANS
+
+Then resolve dependencies, check the resulting values and build:
+
+    make olddefconfig
+    grep -E '^CONFIG_(MODULES|INET|KVM|KVM_INTEL|KVM_AMD|INFINIBAND|INFINIBAND_ADDR_TRANS)=' .config
+    make -j4
+    find arch -name kvm-gvm.ko
+    make kernelrelease
+
+Install the matching kernel, modules and platform files using your
+distribution's normal procedure. Follow the host build guide for the
+architecture-specific image, initramfs and bootloader steps. Boot the
+new kernel, compare uname -r with make kernelrelease, then run:
+
+    case "$(uname -m)" in
+      x86_64)
+        case "$(awk '/^vendor_id/ {print $3; exit}' /proc/cpuinfo)" in
+          GenuineIntel) sudo modprobe kvm-intel ;;
+          AuthenticAMD) sudo modprobe kvm-amd ;;
+        esac ;;
+      riscv64) sudo modprobe kvm ;;
+    esac
+    sudo modprobe kvm-gvm
+    test -d /sys/module/kvm_gvm && echo "GiantVM provider loaded"
+    test -r /dev/kvm && test -w /dev/kvm && echo "KVM accessible"
+
+Arm64 builds KVM into the host kernel. The GiantVM provider is a
+separate module on all three architectures. There is no CONFIG_GVM
+switch in this kernel. A stock distribution KVM lacks the provider
+hooks, so copying kvm-gvm.ko alone to a stock kernel will not work.
+
+
+VM setup and lifetime
+---------------------
+
+virt/kvm/gvm/Makefile.kvm links core.c and the architecture's hooks.c
+into KVM. The remaining provider objects form kvm-gvm.ko. Loading the
+module registers a kvm_gvm_ops table. Ordinary VMs remain on their
+usual KVM path even when the provider is loaded.
+
+1. QEMU checks KVM_CAP_GVM_TRANSPORTS. The result is a capability mask
+   for the loaded provider. QEMU selects the mode for each VM.
+2. For network memory, QEMU issues KVM_DSM_SET_TRANSPORT followed by
+   KVM_DSM_ENABLE with the node index and ordered peer list. For two
+   processes on one host, KVM_GVM_SHM_ENABLE joins a shared session.
+3. The first setup ioctl binds the provider to that VM and holds a
+   module reference. QEMU supplies routing information for remote
+   interrupts and, where supported, device notifications.
+4. On teardown, module.c stops notifications, interrupts and DSM,
+   releases the shared session and memory state, and core.c drops the
+   reference. Shut down the guest and wait for all peer processes to
+   exit before replacing modules.
+
+The userspace ABI is in include/uapi/linux/kvm.h. The corresponding
+QEMU definitions are in linux-headers/linux/kvm.h in GVM-qemu.
+
+
+Memory and I/O
+--------------
+
+Network mode uses Ivy-style distributed shared memory (DSM). Guest RAM
+is one logical address space. A local backing page may be absent, shared
+read-only or writable by its owner. Guest NUMA placement and current
+page ownership are separate decisions.
+
+  * Node 0 supplies untouched pages. A reader follows the owner hint,
+    obtains the current data and joins the page's set of readers.
+  * A writer needs exclusive access. The protocol revokes other copies
+    and coordinates ownership transfer before allowing a writable
+    mapping. The architecture invalidates stale translations as needed.
+  * The common code tracks KVM memory slots and reverse mappings.
+    Architecture code connects this protocol to x86 EPT/NPT, Arm
+    stage-2 or RISC-V G-stage translation and local TLB invalidation.
+  * Ordinary QEMU memory copies use KVM_DSM_MEMCPY when DSM is active.
+    The copy path handles page boundaries so a cross-page operation
+    does not wait on a second page while retaining the first page lock.
+  * Device DMA has a separate mapping lifetime. KVM_GVM_DMA_TRY_PIN
+    checks whether a direct mapping is available. For eligible temporary
+    buffers QEMU can use KVM_GVM_DMA_COPY to stage data at the owner.
+    A successful pin must be released. Persistent mappings and ring
+    caches cannot use a temporary snapshot.
+
+Same-host SHM maps the same RAM backing into two QEMU processes. KVM
+pairs the VMs using the session file and can route IRQs between them.
+This mode bypasses network DSM, including page fetches and ownership
+transfers. It exercises the split CPU model on a single machine.
+
+
+Interrupts, device notifications and time
+-----------------------------------------
+
+The shared IRQ router resolves a target vCPU to its owner. Local targets
+can use local delivery. For remote delivery the sending architecture
+encodes an event, the common channel transports it and the receiving
+architecture applies it. KVM_GVM_IRQ_LINKS and KVM_GVM_IRQ_RDMA_LINKS
+configure the routes. RDMA IRQ delivery needs KVM_CAP_GVM_IRQ_RDMA.
+
+A queue kick travels in the other direction from a completion interrupt.
+For a registered route, the kernel forwards the matching guest write to
+the device owner's eventfd. Only the notification crosses this link.
+The device still accesses descriptors and data through coherent RAM.
+
+For distributed clocks, QEMU samples counters against node 0 and fits
+the offset and drift. KVM applies the architecture-specific corrections.
+The guest reads a local counter without a DSM exchange on every read.
+
+    x86-64    LAPIC/IPI delivery, APIC state and EOI forwarding.
+              TSC offset and hardware scaling where available.
+    Arm64     GICv3 distributor, SGIs, SPIs, CPU_ON and TLBI events.
+              Virtual counter adjustment via KVM_ARM_SET_COUNTER_OFFSET.
+    RISC-V    SBI hart start/status, IPIs, fences and external interrupts.
+              Timer delta via KVM_GVM_RISCV_COUNTER_OFFSET.
+
+RISC-V also needs coherent access when KVM itself reads guest memory,
+for example to fetch an instruction during emulation. The shared fault
+helper in arch/riscv/kvm/guest-access.c distinguishes these reads from
+guest exits that can initiate MMIO emulation.
+
+
+Where to read the code
+----------------------
+
+    virt/kvm/gvm/
+      core.c, module.c       Provider registration, VM binding and teardown
+      gvm-ops.h, gvm-types.h Interfaces and per-VM state
+      dsm/dsm.c              Per-VM setup, worker and fault entry
+      dsm/ivy.c              Reads, writes, invalidations and owner-side DMA
+      dsm/memslot.c, rmap.c  Slot lifetime and reverse mappings
+      dsm/dma.c              User copies and pin accounting
+      transport/
+        dsm-network.c        Per-VM selection of DSM network operations
+        ktcp.c, krdma.c      TCP and RDMA page transport
+        channel*.c, irq.c    Peer channels, IRQ routing and replies
+      device/
+        gvm-ioeventfd.c      Remote eventfd registration and queue kicks
+        gvm-shm.c            Same-host pairing and shared IRQ state
+
+    arch/{x86,arm64,riscv}/kvm/gvm/
+      hooks.c, arch.c        KVM call sites and architecture operations
+      irq-message.h          Architecture-specific event layout
+      apic.c, tsc.c          x86 interrupt and TSC handling
+      gic.c                  Arm interrupt handling
+
+The RDMA transport posts receive buffers ahead of time and recycles
+send slots on completion. A page request can still wait for a peer's
+reply or invalidation acknowledgements. Workloads that repeatedly
+write the same page on different nodes can incur frequent transfers.
+
+
+First boot and reporting issues
+-------------------------------
+
+Start with the two-host TCP example in GVM-qemu. Choose the same total
+RAM, CPU count, transport and ordered addresses on both hosts. Start
+node 0 first. Inside the guest, run lscpu and check the online CPU
+list. For two groups of two, expect 0-3. Power off from the guest.
+
+If the transport is unavailable, check the running kernel, the loaded
+provider and the configuration above. For RDMA check both interfaces
+and the RDMA kernel drivers. Include the two Git revisions, host
+architecture, kernel configuration, transport and launch commands
+when reporting a GiantVM issue at:
+
+    https://github.com/GiantVM/GVM-kernel/issues
+
+The original Linux kernel documentation follows.
+
 Linux kernel
 ============
 
