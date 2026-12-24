@@ -97,10 +97,18 @@ void kvm_gvm_destroy(struct kvm *kvm)
 	}
 }
 
+/* SHM binds the provider for interrupts, but uses ordinary KVM memory. */
+static inline const struct kvm_gvm_ops *gvm_dsm_ops(struct kvm *kvm)
+{
+	if (!READ_ONCE(kvm->arch.dsm_enabled))
+		return NULL;
+	return smp_load_acquire(&kvm->arch.gvm_ops);
+}
+
 int kvm_gvm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 		struct kvm_memory_slot **slot, gfn_t gfn, bool write)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&vcpu->kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(vcpu->kvm);
 
 	if (ops)
 		return ops->vcpu_acquire_page(vcpu, slot, gfn, write);
@@ -112,7 +120,7 @@ int kvm_gvm_vcpu_acquire_page(struct kvm_vcpu *vcpu,
 void kvm_gvm_vcpu_release_page(struct kvm_vcpu *vcpu,
 		struct kvm_memory_slot *slot, gfn_t gfn)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&vcpu->kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(vcpu->kvm);
 
 	if (ops)
 		ops->vcpu_release_page(vcpu, slot, gfn);
@@ -121,7 +129,7 @@ void kvm_gvm_vcpu_release_page(struct kvm_vcpu *vcpu,
 int kvm_gvm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
 		unsigned long len, bool write)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(kvm);
 
 	if (ops)
 		return ops->acquire(kvm, slots, gpa, len, write);
@@ -133,7 +141,7 @@ int kvm_gvm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
 int kvm_gvm_vcpu_acquire(struct kvm_vcpu *vcpu, struct kvm_memslots **slots,
 		gpa_t gpa, unsigned long len, bool write)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&vcpu->kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(vcpu->kvm);
 
 	if (ops)
 		return ops->vcpu_acquire(vcpu, slots, gpa, len, write);
@@ -145,7 +153,7 @@ int kvm_gvm_vcpu_acquire(struct kvm_vcpu *vcpu, struct kvm_memslots **slots,
 void kvm_gvm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
 		unsigned long len)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(kvm);
 
 	if (ops)
 		ops->release(kvm, slot, gpa, len);
@@ -154,7 +162,7 @@ void kvm_gvm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
 void kvm_gvm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 		gpa_t gpa, unsigned long len)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&vcpu->kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(vcpu->kvm);
 
 	if (ops)
 		ops->vcpu_release(vcpu, slots, gpa, len);
@@ -163,9 +171,9 @@ void kvm_gvm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 int kvm_gvm_prepare_memslot(struct kvm *kvm, const struct kvm_memory_slot *old,
 			    struct kvm_memory_slot *new, enum kvm_mr_change change)
 {
-	const struct kvm_gvm_ops *ops = smp_load_acquire(&kvm->arch.gvm_ops);
+	const struct kvm_gvm_ops *ops = gvm_dsm_ops(kvm);
 
-	if (!ops || !READ_ONCE(kvm->arch.dsm_enabled) || change == KVM_MR_FLAGS_ONLY)
+	if (!ops || change == KVM_MR_FLAGS_ONLY)
 		return 0;
 	return ops->prepare_memslot(kvm, old, new);
 }
