@@ -9,6 +9,7 @@
 #include <linux/errno.h>
 #include <linux/err.h>
 #include <linux/kvm_host.h>
+#include "gvm-arch-irq.h"
 #include <asm/sbi.h>
 #include <asm/kvm_vcpu_timer.h>
 #include <asm/kvm_vcpu_pmu.h>
@@ -60,12 +61,15 @@ static int kvm_sbi_ext_ipi_handler(struct kvm_vcpu *vcpu, struct kvm_run *run,
 	kvm_riscv_vcpu_pmu_incr_fw(vcpu, SBI_PMU_FW_IPI_SENT);
 	kvm_for_each_vcpu(i, tmp, vcpu->kvm) {
 		if (hbase != -1UL) {
-			if (tmp->vcpu_id < hbase)
+			if (tmp->vcpu_id < hbase || tmp->vcpu_id - hbase >= BITS_PER_LONG)
 				continue;
 			if (!(hmask & (1UL << (tmp->vcpu_id - hbase))))
 				continue;
 		}
-		ret = kvm_riscv_vcpu_set_interrupt(tmp, IRQ_VS_SOFT);
+		if (gvm_riscv_remote(tmp))
+			ret = gvm_riscv_send(vcpu->kvm, tmp->vcpu_id, GVM_IPI, 0, 0);
+		else
+			ret = kvm_riscv_vcpu_set_interrupt(tmp, IRQ_VS_SOFT);
 		if (ret < 0)
 			break;
 		kvm_riscv_vcpu_pmu_incr_fw(tmp, SBI_PMU_FW_IPI_RCVD);
@@ -87,6 +91,13 @@ static int kvm_sbi_ext_rfence_handler(struct kvm_vcpu *vcpu, struct kvm_run *run
 	unsigned long hmask = cp->a0;
 	unsigned long hbase = cp->a1;
 	unsigned long funcid = cp->a6;
+
+	if (funcid <= SBI_EXT_RFENCE_REMOTE_SFENCE_VMA_ASID &&
+	    gvm_riscv_fence(vcpu->kvm, hbase, hmask,
+			    funcid == SBI_EXT_RFENCE_REMOTE_FENCE_I)) {
+		retdata->err_val = SBI_ERR_FAILURE;
+		return 0;
+	}
 
 	switch (funcid) {
 	case SBI_EXT_RFENCE_REMOTE_FENCE_I:

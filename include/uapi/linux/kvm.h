@@ -284,6 +284,8 @@ struct kvm_xen_exit {
 /* for KVM_RUN, returned by mmap(vcpu_fd, offset=0) */
 #ifdef __aarch64__
 #define KVM_GVM_ARM_LOCAL_CPUS _IOW(KVMIO, 0xfa, __u32)
+#elif defined(__riscv)
+#define KVM_GVM_RISCV_COUNTER_OFFSET _IOW(KVMIO, 0xfa, __u64)
 #endif
 
 struct kvm_run {

@@ -3,7 +3,7 @@
 #define KVM_GVM_SHM_H
 #include <linux/kvm_host.h>
 
-#ifdef CONFIG_ARM64
+#if defined(CONFIG_ARM64) || defined(CONFIG_RISCV)
 #include "gvm-types.h"
 #define gvm_shm_slot(vm) ((vm)->arch.gvm->shm_group)
 #else

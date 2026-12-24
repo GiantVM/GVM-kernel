@@ -14,6 +14,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/kvm_host.h>
+#include "gvm-ops.h"
 #include <linux/sched/signal.h>
 #include <asm/csr.h>
 #include <asm/page.h>
@@ -559,6 +560,9 @@ bool kvm_set_spte_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
 	if (!kvm->arch.pgd)
 		return false;
 
+	if (READ_ONCE(kvm->arch.dsm_enabled) && gvm_dsm_slot(range->slot))
+		return kvm_unmap_gfn_range(kvm, range);
+
 	WARN_ON(range->end - range->start != 1);
 
 	ret = gstage_map_page(kvm, NULL, range->start << PAGE_SHIFT,
@@ -622,6 +626,8 @@ int kvm_riscv_gstage_map(struct kvm_vcpu *vcpu,
 	bool logging = (memslot->dirty_bitmap &&
 			!(memslot->flags & KVM_MEM_READONLY)) ? true : false;
 	unsigned long vma_pagesize, mmu_seq;
+	bool dsm = READ_ONCE(kvm->arch.dsm_enabled) && gvm_dsm_slot(memslot);
+	int grant = GVM_ACCESS_WRITE;
 
 	/* We need minimum second+third level pages */
 	ret = kvm_mmu_topup_memory_cache(pcache, gstage_pgd_levels);
@@ -644,7 +650,7 @@ int kvm_riscv_gstage_map(struct kvm_vcpu *vcpu,
 	else
 		vma_pageshift = PAGE_SHIFT;
 	vma_pagesize = 1ULL << vma_pageshift;
-	if (logging || (vma->vm_flags & VM_PFNMAP))
+	if (dsm || logging || (vma->vm_flags & VM_PFNMAP))
 		vma_pagesize = PAGE_SIZE;
 
 	if (vma_pagesize == PMD_SIZE || vma_pagesize == PUD_SIZE)
@@ -668,20 +674,33 @@ int kvm_riscv_gstage_map(struct kvm_vcpu *vcpu,
 		return -EFAULT;
 	}
 
+	/* Hold the DSM grant across PFN lookup and G-stage installation. */
+	if (dsm) {
+		grant = kvm_gvm_vcpu_acquire_page(vcpu, &memslot, gfn, is_write);
+		if (grant < 0)
+			return grant == -EAGAIN ? 0 : grant;
+		if (grant == GVM_ACCESS_NONE || (is_write && grant != GVM_ACCESS_WRITE)) {
+			ret = -EFAULT;
+			goto out_grant;
+		}
+	}
 	hfn = gfn_to_pfn_prot(kvm, gfn, is_write, &writable);
 	if (hfn == KVM_PFN_ERR_HWPOISON) {
 		send_sig_mceerr(BUS_MCEERR_AR, (void __user *)hva,
 				vma_pageshift, current);
-		return 0;
+		ret = 0;
+		goto out_grant;
 	}
-	if (is_error_noslot_pfn(hfn))
-		return -EFAULT;
+	if (is_error_noslot_pfn(hfn)) {
+		ret = -EFAULT;
+		goto out_grant;
+	}
 
 	/*
 	 * If logging is active then we allow writable pages only
 	 * for write faults.
 	 */
-	if (logging && !is_write)
+	if ((logging && !is_write) || grant != GVM_ACCESS_WRITE)
 		writable = false;
 
 	spin_lock(&kvm->mmu_lock);
@@ -706,8 +725,24 @@ out_unlock:
 	spin_unlock(&kvm->mmu_lock);
 	kvm_set_pfn_accessed(hfn);
 	kvm_release_pfn_clean(hfn);
+out_grant:
+	if (dsm)
+		kvm_gvm_vcpu_release_page(vcpu, memslot, gfn);
 	return ret;
 }
+
+bool kvm_gvm_restrict(struct kvm *kvm, struct kvm_memory_slot *slot,
+		      gfn_t gfn, bool readonly)
+{
+	gpa_t addr = gfn << PAGE_SHIFT;
+
+	if (readonly)
+		gstage_wp_range(kvm, addr, addr + PAGE_SIZE);
+	else
+		gstage_unmap_range(kvm, addr, PAGE_SIZE, false);
+	return false;
+}
+EXPORT_SYMBOL_NS_GPL(kvm_gvm_restrict, KVM_GVM);
 
 int kvm_riscv_gstage_alloc_pgd(struct kvm *kvm)
 {

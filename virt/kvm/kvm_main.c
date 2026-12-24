@@ -16,7 +16,7 @@
 #include <kvm/iodev.h>
 
 #include <linux/kvm_host.h>
-#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64) || defined(CONFIG_RISCV)
 #include "gvm-ops.h"
 #endif
 #include <linux/kvm.h>
@@ -1671,7 +1671,7 @@ static int kvm_prepare_memory_region(struct kvm *kvm,
 	}
 
 	r = kvm_arch_prepare_memory_region(kvm, old, new, change, mem);
-#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64) || defined(CONFIG_RISCV)
 	if (!r) {
 		r = kvm_gvm_prepare_memslot(kvm, old, new, change);
 		if (r && new)
@@ -4665,7 +4665,7 @@ static int kvm_vm_ioctl_enable_dirty_log_ring(struct kvm *kvm, u32 size)
 
 	mutex_lock(&kvm->lock);
 
-#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+#if defined(CONFIG_X86) || defined(CONFIG_ARM64) || defined(CONFIG_RISCV)
 	/* Serialize with kvm_dsm_init(): DSM needs bitmap dirty logging. */
 	if (kvm->arch.dsm_enabled) {
 		mutex_unlock(&kvm->lock);

@@ -86,7 +86,7 @@ struct dsm_conn {
 	struct list_head link;
 	struct kvm *kvm;
 	kconnection_t *sock;
-	bool disconnect_reported;
+	unsigned int disconnect_reported;
 	unsigned int nr_threads;
 	struct task_struct *threads[];
 };

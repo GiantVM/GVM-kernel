@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/kvm_host.h>
+#include "../../kvm_mm.h"
 #include "gvm-ops.h"
 
 /*
@@ -244,7 +246,7 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 	}
 
 	mutex_lock(slot->rmap_lock);
-	write_lock(&kvm->mmu_lock);
+	KVM_MMU_LOCK(kvm);
 
 	for (iter = *head; iter.value;) {
 		gfn_t encoded = rmap_pop(&iter);
@@ -266,6 +268,6 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 	}
 	if (flush)
 		kvm_flush_remote_tlbs(kvm);
-	write_unlock(&kvm->mmu_lock);
+	KVM_MMU_UNLOCK(kvm);
 	mutex_unlock(slot->rmap_lock);
 }

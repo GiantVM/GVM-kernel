@@ -17,6 +17,7 @@
 #include <linux/sched/signal.h>
 #include <linux/fs.h>
 #include <linux/kvm_host.h>
+#include "gvm-arch-irq.h"
 #include <asm/csr.h>
 #include <asm/cacheflush.h>
 #include <asm/kvm_vcpu_vector.h>
@@ -223,6 +224,9 @@ long kvm_arch_vcpu_async_ioctl(struct file *filp,
 		if (copy_from_user(&irq, argp, sizeof(irq)))
 			return -EFAULT;
 
+		if (gvm_riscv_remote(vcpu))
+			return gvm_riscv_send(vcpu->kvm, vcpu->vcpu_id, GVM_EXTERNAL,
+					      irq.irq == KVM_INTERRUPT_SET, 0);
 		if (irq.irq == KVM_INTERRUPT_SET)
 			return kvm_riscv_vcpu_set_interrupt(vcpu, IRQ_VS_EXT);
 		else
@@ -626,6 +630,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 	int ret;
 	struct kvm_cpu_trap trap;
 	struct kvm_run *run = vcpu->run;
+
+	if (gvm_riscv_remote(vcpu))
+		return -EPERM;
 
 	/* Mark this VCPU ran at least once */
 	vcpu->arch.ran_atleast_once = true;

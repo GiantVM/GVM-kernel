@@ -87,7 +87,7 @@ struct kvm_gvm {
 	char **cluster_iplist;
 	struct gvm_notify *gvm_notify;
 	struct gvm_irq_pair *shm_irqs;
-#ifdef CONFIG_ARM64
+#if defined(CONFIG_ARM64) || defined(CONFIG_RISCV)
 	struct gvm_shm_group *shm_group;
 #endif
 };

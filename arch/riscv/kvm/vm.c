@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 #include <linux/kvm_host.h>
+#include "gvm-ops.h"
 
 const struct _kvm_stats_desc kvm_vm_stats_desc[] = {
 	KVM_GENERIC_VM_STATS()
@@ -50,7 +51,9 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 
 void kvm_arch_destroy_vm(struct kvm *kvm)
 {
+	kvm_gvm_stop(kvm);
 	kvm_destroy_vcpus(kvm);
+	kvm_gvm_destroy(kvm);
 
 	kvm_riscv_aia_destroy_vm(kvm);
 }
@@ -175,6 +178,13 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	int r;
 
 	switch (ext) {
+	case KVM_CAP_GVM_TRANSPORTS:
+		return kvm_gvm_caps();
+	case KVM_CAP_GVM_IRQ_RDMA:
+		return !!(kvm_gvm_caps() & KVM_GVM_CAP_RDMA);
+	case KVM_CAP_GVM_DMA:
+	case KVM_CAP_GVM_IRQ_LINKS:
+		return !!kvm_gvm_caps();
 	case KVM_CAP_IRQCHIP:
 		r = kvm_riscv_aia_available();
 		break;
@@ -211,5 +221,21 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
-	return -EINVAL;
+	struct kvm *kvm = filp->private_data;
+
+	switch (ioctl) {
+	case KVM_DSM_ENABLE:
+	case KVM_DSM_SET_TRANSPORT:
+	case KVM_DSM_MEMPIN:
+	case KVM_DSM_MEMCPY:
+	case KVM_GVM_DMA_TRY_PIN:
+	case KVM_GVM_DMA_COPY:
+	case KVM_GVM_IRQ_RDMA_LINKS:
+	case KVM_GVM_RISCV_COUNTER_OFFSET:
+	case KVM_GVM_SHM_ENABLE:
+	case KVM_GVM_IRQ_LINKS:
+		return kvm_gvm_ioctl(kvm, ioctl, arg);
+	default:
+		return -EINVAL;
+	}
 }

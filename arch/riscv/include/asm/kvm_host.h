@@ -101,7 +101,15 @@ struct kvm_arch {
 
 	/* AIA Guest/VM context */
 	struct kvm_aia aia;
+
+	bool dsm_enabled;
+	bool gvm_clock_set;
+	int dsm_id;
+	const struct kvm_gvm_ops *gvm_ops;
+	struct kvm_gvm *gvm;
+	struct gvm_irq_router *gvm_irqs;
 };
+
 
 struct kvm_cpu_trap {
 	unsigned long sepc;
