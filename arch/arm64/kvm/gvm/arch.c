@@ -7,15 +7,16 @@ long gvm_arch_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 
 	switch (ioctl) {
 	case KVM_GVM_ARM_LOCAL_CPUS: {
-		u32 count;
+		u32 count, nodes;
 		int ret = -EINVAL;
 
 		if (get_user(count, (u32 __user *)argp))
 			return -EFAULT;
 		mutex_lock(&kvm->lock);
-		if (kvm->arch.dsm_enabled && !kvm->created_vcpus &&
+		nodes = gvm_uses_shm(kvm) ? 2 : kvm->arch.gvm->cluster_iplist_len;
+		if (kvm_gvm_active(kvm) && nodes && !kvm->created_vcpus &&
 		    !kvm->arch.local_cpu_num && count &&
-		    count <= KVM_MAX_VCPUS / kvm->arch.gvm->cluster_iplist_len) {
+		    count <= KVM_MAX_VCPUS / nodes) {
 			kvm->arch.local_cpu_num = count;
 			ret = 0;
 		}

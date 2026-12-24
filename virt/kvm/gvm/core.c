@@ -50,12 +50,12 @@ long kvm_gvm_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 
 	if (!ops) {
 		switch (ioctl) {
+		case KVM_GVM_SHM_ENABLE:
 		case KVM_DSM_SET_TRANSPORT:
 		case KVM_DSM_ENABLE:
 			break;
 		default:
-			if (!gvm_arch_setup_ioctl(ioctl))
-				return -EOPNOTSUPP;
+			return -EOPNOTSUPP;
 		}
 		mutex_lock(&provider_lock);
 		ops = kvm->arch.gvm_ops;

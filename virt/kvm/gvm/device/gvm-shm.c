@@ -5,7 +5,7 @@
 #include "gvm-shm.h"
 #include "gvm-types.h"
 #include "irq-link.h"
-#include "irq.h"
+#include "gvm-arch-irq.h"
 
 struct gvm_shm_group {
 	struct list_head link;
@@ -49,7 +49,7 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
 	}
 	g->kernel_irq = p->flags & KVM_GVM_SHM_IRQ;
 	if (g->kernel_irq) {
-		g->split = irqchip_split(kvm);
+		g->split = gvm_arch_irq_split(kvm);
 		mutex_init(&g->pair.lock);
 		ret = gvm_irq_fifo_init(&g->pair.to[0]);
 		if (!ret)
@@ -64,7 +64,7 @@ int kvm_gvm_shm_enable(struct kvm *kvm, const struct kvm_gvm_shm *p)
 	list_add_tail(&g->link, &gvm_shm_groups);
 join:
 	if (g->kernel_irq != !!(p->flags & KVM_GVM_SHM_IRQ) ||
-	    (g->kernel_irq && g->split != irqchip_split(kvm))) {
+	    (g->kernel_irq && g->split != gvm_arch_irq_split(kvm))) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -80,7 +80,7 @@ join:
 	kvm->arch.dsm_id = p->node;
 	if (g->kernel_irq)
 		kvm->arch.gvm->shm_irqs = &g->pair;
-	WRITE_ONCE(kvm->arch.gvm_shm, g);
+	WRITE_ONCE(gvm_shm_slot(kvm), g);
 out:
 	mutex_unlock(&gvm_shm_groups_lock);
 	fput(file);
@@ -89,12 +89,12 @@ out:
 
 void kvm_gvm_shm_leave(struct kvm *kvm)
 {
-	struct gvm_shm_group *g = kvm->arch.gvm_shm;
+	struct gvm_shm_group *g = gvm_shm_slot(kvm);
 
 	if (!g)
 		return;
 	mutex_lock(&gvm_shm_groups_lock);
-	WRITE_ONCE(kvm->arch.gvm_shm, NULL);
+	WRITE_ONCE(gvm_shm_slot(kvm), NULL);
 	if (g->kernel_irq) {
 		int i;
 

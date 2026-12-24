@@ -24,7 +24,7 @@ static void gvm_destroy(struct kvm *kvm)
 {
 	gvm_notify_free(kvm);
 	gvm_irq_free(kvm);
-	gvm_arch_destroy(kvm);
+	kvm_gvm_shm_leave(kvm);
 	kvm_dsm_free(kvm);
 	kfree(kvm->arch.gvm);
 	kvm->arch.gvm = NULL;
@@ -36,6 +36,16 @@ static long gvm_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 	int r;
 
 	switch (ioctl) {
+	case KVM_GVM_SHM_ENABLE: {
+		struct kvm_gvm_shm p;
+
+		if (copy_from_user(&p, argp, sizeof(p)))
+			return -EFAULT;
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
+		r = kvm_gvm_shm_enable(kvm, &p);
+		mutex_unlock(&kvm->arch.gvm->dsm_lock);
+		return r;
+	}
 	case KVM_GVM_NOTIFY_LINKS:
 		mutex_lock(&kvm->arch.gvm->dsm_lock);
 		r = gvm_notify_attach(kvm, argp);
@@ -73,7 +83,7 @@ static struct kvm_gvm_ops gvm_ops __ro_after_init = {
 
 static int __init gvm_init(void)
 {
-	gvm_ops.caps = kvm_dsm_transports();
+	gvm_ops.caps = kvm_dsm_transports() | KVM_GVM_CAP_SHM | KVM_GVM_CAP_SHM_IRQ;
 	gvm_arch_init(&gvm_ops);
 	return kvm_gvm_register(&gvm_ops);
 }

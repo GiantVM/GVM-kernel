@@ -9,7 +9,7 @@ kvm-y += $(gvm)/core.o gvm/hooks.o
 ifdef CONFIG_KVM
 ifdef CONFIG_MODULES
 obj-m += kvm-gvm.o
-kvm-gvm-y := $(gvm)/module.o gvm/arch.o \
+kvm-gvm-y := $(gvm)/module.o $(gvm)/device/gvm-shm.o gvm/arch.o \
 	$(gvm)/dsm/dsm.o $(gvm)/dsm/memslot.o $(gvm)/dsm/dsm-util.o $(gvm)/dsm/ivy.o \
 	$(gvm)/dsm/rmap.o $(gvm)/dsm/dma.o $(gvm)/transport/dsm-network.o \
 	$(gvm)/transport/channel.o $(gvm)/transport/irq.o $(gvm)/device/gvm-ioeventfd.o

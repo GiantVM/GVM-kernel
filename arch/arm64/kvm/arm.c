@@ -1613,6 +1613,7 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	struct kvm_device_attr attr;
 
 	switch (ioctl) {
+	case KVM_GVM_SHM_ENABLE:
 	case KVM_DSM_ENABLE:
 	case KVM_DSM_SET_TRANSPORT:
 	case KVM_DSM_MEMPIN:

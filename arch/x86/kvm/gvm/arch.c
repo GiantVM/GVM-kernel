@@ -2,6 +2,12 @@
 #include "gvm-ops.h"
 #include "x86.h"
 #include "lapic.h"
+#include "irq.h"
+
+bool gvm_arch_irq_split(struct kvm *kvm)
+{
+	return irqchip_split(kvm);
+}
 
 static bool gvm_vcpu_local(struct kvm_lapic *apic)
 {
@@ -83,16 +89,6 @@ long gvm_arch_ioctl(struct kvm *kvm, unsigned int ioctl, unsigned long arg)
 	switch (ioctl) {
 	case KVM_GVM_SET_TSC:
 		return gvm_set_tsc(kvm, argp);
-	case KVM_GVM_SHM_ENABLE: {
-		struct kvm_gvm_shm p;
-
-		if (copy_from_user(&p, argp, sizeof(p)))
-			return -EFAULT;
-		mutex_lock(&kvm->arch.gvm->dsm_lock);
-		r = kvm_gvm_shm_enable(kvm, &p);
-		mutex_unlock(&kvm->arch.gvm->dsm_lock);
-		return r;
-	}
 	case KVM_DSM_IPI: {
 		struct kvm_dipi_params params;
 		struct kvm_vcpu *vcpu = NULL;
@@ -167,7 +163,6 @@ out:
 
 void gvm_arch_init(struct kvm_gvm_ops *ops)
 {
-	ops->caps |= KVM_GVM_CAP_SHM | KVM_GVM_CAP_SHM_IRQ;
 	ops->arch.ipi_targets_local = gvm_ipi_targets_local;
 	ops->arch.irq_apic_base = gvm_irq_apic_base;
 	ops->arch.irq_apic_write = gvm_irq_apic_write;
@@ -176,9 +171,4 @@ void gvm_arch_init(struct kvm_gvm_ops *ops)
 	ops->arch.irq_eoi = gvm_irq_eoi;
 	ops->arch.irq_bus_read = gvm_irq_bus_read;
 	ops->arch.irq_bus_write = gvm_irq_bus_write;
-}
-
-void gvm_arch_destroy(struct kvm *kvm)
-{
-	kvm_gvm_shm_leave(kvm);
 }

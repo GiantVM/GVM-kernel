@@ -2,6 +2,7 @@
 #ifndef KVM_X86_GVM_IRQ_H
 #define KVM_X86_GVM_IRQ_H
 #include <linux/kvm_host.h>
+bool gvm_arch_irq_split(struct kvm *kvm);
 struct dest_map;
 int gvm_set_tsc(struct kvm *kvm, void __user *argp);
 void gvm_irq_apic_base(struct kvm_vcpu *v, u64 base);
@@ -32,11 +33,6 @@ struct gvm_arch_ops {
 	typeof(&gvm_irq_bus_write) irq_bus_write;
 };
 
-void gvm_arch_destroy(struct kvm *kvm);
-static inline bool gvm_arch_setup_ioctl(unsigned int cmd)
-{
-	return cmd == KVM_GVM_SHM_ENABLE;
-}
 
 void kvm_gvm_irq_apic_base(struct kvm_vcpu *v, u64 base);
 void kvm_gvm_irq_apic_write(struct kvm_vcpu *v, u32 reg, u32 val);
