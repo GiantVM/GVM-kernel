@@ -126,8 +126,10 @@ static int irq_worker(void *arg)
 
 	while (!kthread_should_stop() && !READ_ONCE(p->stopping)) {
 		if (q) {
-			wait_event(q->wait, kthread_should_stop() || READ_ONCE(q->closed) ||
-				   READ_ONCE(p->failed) || !kfifo_is_empty(&q->queue));
+			/* An idle VM may leave the IRQ FIFO empty indefinitely. */
+			wait_event_idle(q->wait, kthread_should_stop() ||
+					READ_ONCE(q->closed) || READ_ONCE(p->failed) ||
+					!kfifo_is_empty(&q->queue));
 			if (kthread_should_stop() || READ_ONCE(p->failed) || READ_ONCE(q->closed))
 				break;
 			if (!kfifo_out_spinlocked(&q->queue, &m, 1, &q->lock))
