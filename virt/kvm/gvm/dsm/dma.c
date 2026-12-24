@@ -7,7 +7,7 @@
  */
 static int dsm_copy_user(void __user *dst, const void __user *src, size_t len)
 {
-	char buf[256];
+	char buf[512];
 
 	while (len) {
 		size_t n = min(len, sizeof(buf));
@@ -24,18 +24,20 @@ static int dsm_copy_user(void __user *dst, const void __user *src, size_t len)
 static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		unsigned long userspace_addr, unsigned long length, bool write)
 {
+	void __user *buf = (void __user *)userspace_addr;
+	void __user *ram = (void __user *)host_virt_addr;
 	struct kvm_dsm_memory_slot *slot;
 	struct kvm_memory_slot *memslot;
-	hfn_t vfn, vfn_end;
+	void __user *dst = write ? ram : buf;
+	void __user *src = write ? buf : ram;
+	unsigned long done = 0;
+	hfn_t vfn, end;
 	gfn_t gfn;
+	size_t n;
 	u8 as_id;
-	unsigned long npages, gfn_npages, i, j;
-	unsigned long hva_start, hva_end, l;
-	void __user *user_buf, *ram;
 	int idx, ret = 0;
 
-	if (!length || !access_ok((void __user *)host_virt_addr, length) ||
-	    !access_ok((void __user *)userspace_addr, length))
+	if (!length || !access_ok(ram, length) || !access_ok(buf, length))
 		return -EINVAL;
 	if (current->mm != kvm->mm)
 		return -EFAULT;
@@ -43,70 +45,56 @@ static int kvm_dsm_memcpy(struct kvm *kvm, unsigned long host_virt_addr,
 		return -EINVAL;
 
 	idx = srcu_read_lock(&kvm->srcu);
-
-	vfn_end = ((host_virt_addr + length - 1) >> PAGE_SHIFT) + 1;
-	for (vfn = host_virt_addr >> PAGE_SHIFT; vfn < vfn_end; vfn += npages) {
+	while (done < length) {
+		vfn = (host_virt_addr + done) >> PAGE_SHIFT;
+		n = min(length - done,
+			PAGE_SIZE - offset_in_page(host_virt_addr + done));
 		slot = vfn_to_hvaslot(kvm, vfn);
-		/* for private memslots, do memcpy directly without DSM fetching */
 		if (!slot) {
-			npages = 1;
-			goto do_memcpy;
-		}
-		npages = min(vfn_end - vfn, slot->base_vfn + slot->npages - vfn);
-
-		mutex_lock(&kvm->arch.gvm->dsm_lock);
-		for (i = 0; i < npages; i++) {
-			dsm_lock(slot, vfn + i);
-		}
-
-		for (i = 0; i < npages; i += gfn_npages) {
-			gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn + i, &as_id, NULL,NULL);
-			memslot = gfn == (gfn_t)-1 ? NULL :
-				__gfn_to_memslot(__kvm_memslots(kvm, as_id), gfn);
-			if (!gvm_dsm_slot(memslot) ||
-			    __gfn_to_vfn_memslot(memslot, gfn) != vfn + i) {
-				ret = -EFAULT;
-				goto out_unlock;
-			}
-			gfn_npages = min(npages - i, (unsigned long)(memslot->base_gfn +
-						memslot->npages - gfn));
-			for (j = 0; j < gfn_npages; j++) {
-				ret = kvm_dsm_page_fault(kvm, memslot, gfn + j, as_id, write);
-				if (ret < 0)
-					goto out_unlock;
-			}
-		}
-
-do_memcpy:
-		hva_start = max(host_virt_addr, (unsigned long)(vfn << PAGE_SHIFT));
-		user_buf = (void __user *)(userspace_addr + hva_start - host_virt_addr);
-		if (slot) {
-			hva_end = min(host_virt_addr + length, (unsigned long)
-					(slot->base_vfn + slot->npages) << PAGE_SHIFT);
-		} else {
-			hva_end = min(host_virt_addr + length, (unsigned long)
-					(vfn + 1) << PAGE_SHIFT);
-		}
-		l = hva_end - hva_start;
-		ram = (void __user *)hva_start;
-		ret = write ? dsm_copy_user(ram, user_buf, l) :
-			      dsm_copy_user(user_buf, ram, l);
-		if (!slot) {
+			/* Private mappings have no DSM state. */
+			ret = dsm_copy_user(dst + done, src + done, n);
 			if (ret)
-				goto out;
+				break;
+			done += n;
 			continue;
 		}
 
-out_unlock:
-		for (i = 0; i < npages; i++) {
-			dsm_unlock_fast_path(slot, vfn + i, false);
-			dsm_unlock(slot, vfn + i);
+		mutex_lock(&kvm->arch.gvm->dsm_lock);
+		gfn = __kvm_dsm_vfn_to_gfn(slot, false, vfn, &as_id, NULL, NULL);
+		memslot = gfn == (gfn_t)-1 ? NULL :
+			__gfn_to_memslot(__kvm_memslots(kvm, as_id), gfn);
+		if (!gvm_dsm_slot(memslot) ||
+		    __gfn_to_vfn_memslot(memslot, gfn) != vfn) {
+			ret = -EFAULT;
+			goto unlock;
 		}
+
+		/*
+		 * Reuse the translation across a contiguous run, but never
+		 * fault a second page while holding the first. A peer copying
+		 * the same range may need that first page to answer our fault.
+		 */
+		end = min_t(hfn_t, slot->base_vfn + slot->npages,
+			    vfn + (memslot->base_gfn + memslot->npages - gfn));
+		do {
+			dsm_lock(slot, vfn);
+			ret = kvm_dsm_page_fault(kvm, memslot, gfn, as_id, write);
+			if (ret >= 0)
+				ret = dsm_copy_user(dst + done, src + done, n);
+			dsm_unlock_fast_path(slot, vfn, false);
+			dsm_unlock(slot, vfn);
+			if (ret)
+				break;
+			done += n;
+			n = min(length - done, PAGE_SIZE);
+			gfn++;
+			vfn++;
+		} while (done < length && vfn < end);
+unlock:
 		mutex_unlock(&kvm->arch.gvm->dsm_lock);
-		if (ret < 0)
-			goto out;
+		if (ret)
+			break;
 	}
-out:
 	srcu_read_unlock(&kvm->srcu, idx);
 	return ret;
 }
