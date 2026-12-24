@@ -61,7 +61,9 @@ obj-y	+= patch.o
 obj-y	+= probes/
 obj-$(CONFIG_MMU) += vdso.o vdso/
 
-obj-$(CONFIG_RISCV_M_MODE)	+= traps_misaligned.o
+ifneq ($(filter y,$(CONFIG_RISCV_M_MODE) $(CONFIG_ARCH_ULTRARISC)),)
+obj-y += traps_misaligned.o
+endif
 obj-$(CONFIG_FPU)		+= fpu.o
 obj-$(CONFIG_RISCV_ISA_V)	+= vector.o
 obj-$(CONFIG_SMP)		+= smpboot.o

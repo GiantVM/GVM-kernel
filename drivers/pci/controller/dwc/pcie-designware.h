@@ -307,6 +307,7 @@ struct dw_pcie_host_ops {
 
 struct dw_pcie_rp {
 	bool			has_msi_ctrl:1;
+	bool			bypass_ob_mem_iatu:1;
 	bool			cfg0_io_shared:1;
 	u64			cfg0_base;
 	void __iomem		*va_cfg0_base;

@@ -90,6 +90,11 @@ static int riscv_timer_starting_cpu(unsigned int cpu)
 {
 	struct clock_event_device *ce = per_cpu_ptr(&riscv_clock_event, cpu);
 
+	/* The vDSO reads TIME even when no SBI PMU driver is active. */
+	if (IS_ENABLED(CONFIG_ARCH_ULTRARISC) && IS_ENABLED(CONFIG_GENERIC_GETTIMEOFDAY) &&
+	    !IS_ENABLED(CONFIG_RISCV_M_MODE))
+		csr_set(CSR_SCOUNTEREN, BIT(1));
+
 	ce->cpumask = cpumask_of(cpu);
 	ce->irq = riscv_clock_event_irq;
 	if (riscv_timer_cannot_wake_cpu)

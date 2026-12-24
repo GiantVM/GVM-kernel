@@ -6,6 +6,15 @@ menu "DesignWare-based PCIe controllers"
 config PCIE_DW
 	bool
 
+config PCIE_ULTRARISC
+	bool "UltraRISC DP1000 PCIe host controller"
+	depends on ARCH_ULTRARISC || COMPILE_TEST
+	select PCIE_DW_HOST
+	select PCI_MSI
+	default y if ARCH_ULTRARISC
+	help
+	  Enable the PCIe host controllers on UltraRISC DP1000 systems.
+
 config PCIE_DW_HOST
 	bool
 	select PCIE_DW

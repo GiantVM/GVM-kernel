@@ -601,6 +601,8 @@ void check_unaligned_access(int cpu)
 	word_cycles = -1ULL;
 	/* Do a warmup. */
 	__riscv_copy_words_unaligned(dst, src, MISALIGNED_COPY_SIZE);
+	if (per_cpu(misaligned_access_speed, cpu) == RISCV_HWPROBE_MISALIGNED_EMULATED)
+		goto out;
 	preempt_disable();
 	start_jiffies = jiffies;
 	while ((now = jiffies) == start_jiffies)

@@ -38,6 +38,7 @@
  * Each interrupt source has a priority register associated with it.
  * We always hardwire it to one in Linux.
  */
+#define PENDING_BASE			0x1000
 #define PRIORITY_BASE			0
 #define     PRIORITY_PER_ID		4
 
@@ -62,6 +63,7 @@
 #define	PLIC_ENABLE_THRESHOLD		0
 
 #define PLIC_QUIRK_EDGE_INTERRUPT	0
+#define PLIC_QUIRK_CP100_CLAIM		1
 
 struct plic_priv {
 	struct cpumask lmask;
@@ -90,22 +92,27 @@ static DEFINE_PER_CPU(struct plic_handler, plic_handlers);
 
 static int plic_irq_set_type(struct irq_data *d, unsigned int type);
 
-static void __plic_toggle(void __iomem *enable_base, int hwirq, int enable)
+static u32 __plic_toggle(void __iomem *enable_base, int hwirq, int enable)
 {
 	u32 __iomem *reg = enable_base + (hwirq / 32) * sizeof(u32);
 	u32 hwirq_mask = 1 << (hwirq % 32);
+	u32 value = readl(reg);
 
-	if (enable)
-		writel(readl(reg) | hwirq_mask, reg);
-	else
-		writel(readl(reg) & ~hwirq_mask, reg);
+	value = enable ? value | hwirq_mask : value & ~hwirq_mask;
+	writel(value, reg);
+	return value;
 }
 
 static void plic_toggle(struct plic_handler *handler, int hwirq, int enable)
 {
-	raw_spin_lock(&handler->enable_lock);
-	__plic_toggle(handler->enable_base, hwirq, enable);
-	raw_spin_unlock(&handler->enable_lock);
+	unsigned long flags;
+	u32 value;
+
+	raw_spin_lock_irqsave(&handler->enable_lock, flags);
+	value = __plic_toggle(handler->enable_base, hwirq, enable);
+	if (test_bit(PLIC_QUIRK_CP100_CLAIM, &handler->priv->plic_quirks))
+		handler->enable_save[hwirq / 32] = value;
+	raw_spin_unlock_irqrestore(&handler->enable_lock, flags);
 }
 
 static inline void plic_irq_toggle(const struct cpumask *mask,
@@ -247,7 +254,7 @@ static int plic_irq_suspend(void)
 
 	priv = per_cpu_ptr(&plic_handlers, smp_processor_id())->priv;
 
-	for (i = 0; i < priv->nr_irqs; i++)
+	for (i = 0; i <= priv->nr_irqs; i++)
 		if (readl(priv->regs + PRIORITY_BASE + i * PRIORITY_PER_ID))
 			__set_bit(i, priv->prio_save);
 		else
@@ -260,7 +267,7 @@ static int plic_irq_suspend(void)
 			continue;
 
 		raw_spin_lock(&handler->enable_lock);
-		for (i = 0; i < DIV_ROUND_UP(priv->nr_irqs, 32); i++) {
+		for (i = 0; i < DIV_ROUND_UP(priv->nr_irqs + 1, 32); i++) {
 			reg = handler->enable_base + i * sizeof(u32);
 			handler->enable_save[i] = readl(reg);
 		}
@@ -278,7 +285,7 @@ static void plic_irq_resume(void)
 
 	priv = per_cpu_ptr(&plic_handlers, smp_processor_id())->priv;
 
-	for (i = 0; i < priv->nr_irqs; i++) {
+	for (i = 0; i <= priv->nr_irqs; i++) {
 		index = BIT_WORD(i);
 		writel((priv->prio_save[index] & BIT_MASK(i)) ? 1 : 0,
 		       priv->regs + PRIORITY_BASE + i * PRIORITY_PER_ID);
@@ -291,7 +298,7 @@ static void plic_irq_resume(void)
 			continue;
 
 		raw_spin_lock(&handler->enable_lock);
-		for (i = 0; i < DIV_ROUND_UP(priv->nr_irqs, 32); i++) {
+		for (i = 0; i < DIV_ROUND_UP(priv->nr_irqs + 1, 32); i++) {
 			reg = handler->enable_base + i * sizeof(u32);
 			writel(handler->enable_save[i], reg);
 		}
@@ -357,6 +364,47 @@ static const struct irq_domain_ops plic_irqdomain_ops = {
 };
 
 /*
+ * CP100 can misreport a claim when multiple sources are eligible.
+ * As in RVCK, isolate one pending source while reading CLAIM and restore
+ * the enable masks before dispatch. Source IDs run from 1 through ndev.
+ */
+static u32 cp100_claim(struct plic_handler *handler, void __iomem *claim)
+{
+	u32 __iomem *pending = handler->priv->regs + PENDING_BASE;
+	u32 __iomem *enable = handler->enable_base;
+	unsigned int groups = DIV_ROUND_UP(handler->priv->nr_irqs + 1, 32);
+	unsigned int i, j;
+	u32 mask, hwirq = 0;
+
+	raw_spin_lock(&handler->enable_lock);
+	for (i = 0; i < groups; i++) {
+		if (!handler->enable_save[i])
+			continue;
+		mask = handler->enable_save[i] & readl_relaxed(pending + i);
+		if (mask)
+			break;
+	}
+	if (i == groups)
+		goto out;
+
+	mask &= -mask;
+	for (j = 0; j < groups; j++) {
+		u32 value = j == i ? mask : 0;
+
+		if (handler->enable_save[j] != value)
+			writel_relaxed(value, enable + j);
+	}
+	hwirq = readl(claim);
+	for (j = 0; j < groups; j++) {
+		if (handler->enable_save[j] != (j == i ? mask : 0))
+			writel_relaxed(handler->enable_save[j], enable + j);
+	}
+out:
+	raw_spin_unlock(&handler->enable_lock);
+	return hwirq;
+}
+
+/*
  * Handling an interrupt is a two-step process: first you claim the interrupt
  * by reading the claim register, then you complete the interrupt by writing
  * that source ID back to the same claim register.  This automatically enables
@@ -373,9 +421,16 @@ static void plic_handle_irq(struct irq_desc *desc)
 
 	chained_irq_enter(chip, desc);
 
-	while ((hwirq = readl(claim))) {
-		int err = generic_handle_domain_irq(handler->priv->irqdomain,
-						    hwirq);
+	for (;;) {
+		int err;
+
+		if (test_bit(PLIC_QUIRK_CP100_CLAIM, &handler->priv->plic_quirks))
+			hwirq = cp100_claim(handler, claim);
+		else
+			hwirq = readl(claim);
+		if (!hwirq)
+			break;
+		err = generic_handle_domain_irq(handler->priv->irqdomain, hwirq);
 		if (unlikely(err))
 			pr_warn_ratelimited("can't find mapping for hwirq %lu\n",
 					hwirq);
@@ -441,7 +496,7 @@ static int __init __plic_init(struct device_node *node,
 
 	priv->nr_irqs = nr_irqs;
 
-	priv->prio_save = bitmap_alloc(nr_irqs, GFP_KERNEL);
+	priv->prio_save = bitmap_alloc(nr_irqs + 1, GFP_KERNEL);
 	if (!priv->prio_save)
 		goto out_free_priority_reg;
 
@@ -524,7 +579,7 @@ static int __init __plic_init(struct device_node *node,
 			i * CONTEXT_ENABLE_SIZE;
 		handler->priv = priv;
 
-		handler->enable_save =  kcalloc(DIV_ROUND_UP(nr_irqs, 32),
+		handler->enable_save =  kcalloc(DIV_ROUND_UP(nr_irqs + 1, 32),
 						sizeof(*handler->enable_save), GFP_KERNEL);
 		if (!handler->enable_save)
 			goto out_free_enable_reg;
@@ -586,3 +641,12 @@ static int __init plic_edge_init(struct device_node *node,
 
 IRQCHIP_DECLARE(andestech_nceplic100, "andestech,nceplic100", plic_edge_init);
 IRQCHIP_DECLARE(thead_c900_plic, "thead,c900-plic", plic_edge_init);
+
+static int __init cp100_plic_init(struct device_node *node,
+				  struct device_node *parent)
+{
+	return __plic_init(node, parent, BIT(PLIC_QUIRK_CP100_CLAIM));
+}
+
+IRQCHIP_DECLARE(ultrarisc_cp100_plic, "ultrarisc,cp100-plic", cp100_plic_init);
+IRQCHIP_DECLARE(ultrarisc_dp1000_plic, "ultrarisc,dp1000-plic", cp100_plic_init);
