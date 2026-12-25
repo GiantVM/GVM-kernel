@@ -350,8 +350,12 @@ static int krdma_prepare(struct krdma_cb *cb)
 	ret = krdma_post_recv(cb);
 	if (ret)
 		return ret;
-	/* Advertise 640 us instead of the CM default of 655.36 ms. */
-	return rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_64);
+	/*
+	 * Only 16 receive slots back each QP, and a burst of replies can
+	 * exhaust them for a few microseconds. Ask the sender to retry after
+	 * 10 us rather than stall the whole QP for 640 us.
+	 */
+	return rdma_set_min_rnr_timer(cb->cm_id, IB_RNR_TIMER_000_01);
 }
 
 static int krdma_connect_single(const char *host, const char *port,
