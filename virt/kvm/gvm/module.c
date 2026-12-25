@@ -9,6 +9,8 @@ static int gvm_create(struct kvm *kvm)
 	if (!gvm)
 		return -ENOMEM;
 	mutex_init(&gvm->dsm_lock);
+	mutex_init(&gvm->apply_lock);
+	init_llist_head(&gvm->apply_pending);
 	kvm->arch.gvm = gvm;
 	return 0;
 }

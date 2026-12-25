@@ -220,34 +220,30 @@ fallback:
 	return ~0ULL;
 }
 
-void kvm_dsm_apply_access_right(struct kvm *kvm,
-		struct kvm_dsm_memory_slot *slot, hfn_t vfn, unsigned long dsm_access)
+/* One pending access-right change, queued on the waiter's stack. */
+struct gvm_apply {
+	struct llist_node node;
+	struct kvm_dsm_memory_slot *slot;
+	hfn_t vfn;
+	unsigned long access;
+	bool done;
+};
+
+/* Up to this many memslots' rmap locks are held by one pass. */
+#define GVM_APPLY_SLOTS 8
+
+/* Called with a->slot->rmap_lock and the MMU lock held. */
+static bool gvm_apply_one(struct kvm *kvm, struct gvm_apply *a)
 {
 	kvm_dsm_rmap_t iter;
 	struct kvm_memslots *memslots;
 	struct kvm_memory_slot *target_slot;
-	kvm_dsm_rmap_t *head;
+	kvm_dsm_rmap_t *head = kvm_dsm_rmap_head(a->slot, false, a->vfn);
 	bool flush = false;
 
-	/*
-	 * This should rarely race since we almost always do the memslot
-	 * manipulation at the initialization stage and never modify them
-	 * afterwards. The most likely cause of race would be concurrent accesses
-	 * to a dual-port MMIO device.
-	 */
-	head = kvm_dsm_rmap_head(slot, false, vfn);
-	if (!head) {
-		printk_ratelimited(KERN_ERR "GVM DSM apply_access: node=%u vfn=0x%llx access=0x%lx no_rmap_head base_vfn=0x%llx npages=%lu\n",
-				   READ_ONCE(kvm->arch.dsm_id),
-				   (unsigned long long)vfn, dsm_access,
-				   (unsigned long long)slot->base_vfn,
-				   slot->npages);
-		return;
-	}
-
-	mutex_lock(slot->rmap_lock);
-	KVM_MMU_LOCK(kvm);
-
+	if (a->access != DSM_INVALID && a->access != DSM_MODIFIED &&
+	    a->access != DSM_SHARED)
+		return false;
 	for (iter = *head; iter.value;) {
 		gfn_t encoded = rmap_pop(&iter);
 		u8 as_id = 0;
@@ -257,17 +253,105 @@ void kvm_dsm_apply_access_right(struct kvm *kvm,
 		target_slot = __gfn_to_memslot(memslots, gfn);
 		if (!target_slot || target_slot->flags & KVM_MEMSLOT_INVALID)
 			continue;
-		if (gfn_to_hvaslot(kvm, target_slot, gfn) != slot ||
-		    __gfn_to_vfn_memslot(target_slot, gfn) != vfn)
+		if (gfn_to_hvaslot(kvm, target_slot, gfn) != a->slot ||
+		    __gfn_to_vfn_memslot(target_slot, gfn) != a->vfn)
 			continue;
+		flush |= kvm_gvm_restrict(kvm, target_slot, gfn,
+					  a->access == DSM_SHARED);
+	}
+	return flush;
+}
 
-		if (dsm_access == DSM_INVALID || dsm_access == DSM_MODIFIED ||
-		    dsm_access == DSM_SHARED)
-			flush |= kvm_gvm_restrict(kvm, target_slot, gfn,
-						  dsm_access == DSM_SHARED);
+/*
+ * Apply queued changes under one MMU lock and one remote TLB flush.
+ * Entries whose slot did not fit are returned for another pass.
+ */
+static struct llist_node *gvm_apply_pass(struct kvm *kvm,
+					 struct llist_node *batch)
+{
+	struct kvm_dsm_memory_slot *locked[GVM_APPLY_SLOTS];
+	struct llist_node *node, *next, *rest = NULL, *done = NULL;
+	struct gvm_apply *a;
+	bool flush = false;
+	int n = 0, i;
+
+	for (node = batch; node; node = node->next) {
+		a = llist_entry(node, struct gvm_apply, node);
+		for (i = 0; i < n && locked[i] != a->slot; i++)
+			;
+		if (i == n && n < GVM_APPLY_SLOTS)
+			locked[n++] = a->slot;
+	}
+	/* Only the combiner ever holds more than one rmap lock. */
+	for (i = 0; i < n; i++)
+		mutex_lock(locked[i]->rmap_lock);
+	KVM_MMU_LOCK(kvm);
+	for (node = batch; node; node = next) {
+		next = node->next;
+		a = llist_entry(node, struct gvm_apply, node);
+		for (i = 0; i < n && locked[i] != a->slot; i++)
+			;
+		if (i == n) {
+			node->next = rest;
+			rest = node;
+			continue;
+		}
+		flush |= gvm_apply_one(kvm, a);
+		node->next = done;
+		done = node;
 	}
 	if (flush)
 		kvm_flush_remote_tlbs(kvm);
 	KVM_MMU_UNLOCK(kvm);
-	mutex_unlock(slot->rmap_lock);
+	for (i = 0; i < n; i++)
+		mutex_unlock(locked[i]->rmap_lock);
+	/* A waiter may return once it sees done, so touch each entry last. */
+	for (node = done; node; node = next) {
+		next = node->next;
+		a = llist_entry(node, struct gvm_apply, node);
+		smp_store_release(&a->done, true);
+	}
+	return rest;
+}
+
+/*
+ * Server threads queue their changes and whoever takes apply_lock first
+ * applies the whole queue. Each caller still returns only after its own
+ * change and the TLB flush covering it are complete, so a page is never
+ * handed to another node before its local mappings are revoked.
+ */
+void kvm_dsm_apply_access_right(struct kvm *kvm,
+		struct kvm_dsm_memory_slot *slot, hfn_t vfn, unsigned long dsm_access)
+{
+	struct kvm_gvm *gvm = kvm->arch.gvm;
+	struct gvm_apply self = {
+		.slot = slot,
+		.vfn = vfn,
+		.access = dsm_access,
+	};
+	struct llist_node *batch;
+
+	/*
+	 * This should rarely race since we almost always do the memslot
+	 * manipulation at the initialization stage and never modify them
+	 * afterwards. The most likely cause of race would be concurrent accesses
+	 * to a dual-port MMIO device.
+	 */
+	if (!kvm_dsm_rmap_head(slot, false, vfn)) {
+		printk_ratelimited(KERN_ERR "GVM DSM apply_access: node=%u vfn=0x%llx access=0x%lx no_rmap_head base_vfn=0x%llx npages=%lu\n",
+				   READ_ONCE(kvm->arch.dsm_id),
+				   (unsigned long long)vfn, dsm_access,
+				   (unsigned long long)slot->base_vfn,
+				   slot->npages);
+		return;
+	}
+
+	llist_add(&self.node, &gvm->apply_pending);
+	mutex_lock(&gvm->apply_lock);
+	if (!smp_load_acquire(&self.done)) {
+		batch = llist_del_all(&gvm->apply_pending);
+		while (batch)
+			batch = gvm_apply_pass(kvm, batch);
+	}
+	mutex_unlock(&gvm->apply_lock);
 }

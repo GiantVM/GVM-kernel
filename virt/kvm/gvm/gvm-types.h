@@ -4,6 +4,9 @@
 
 #define IVY_KVM_DSM
 
+#include <linux/llist.h>
+#include <linux/mutex.h>
+
 /* The immutable per-VM ops table owns the concrete TCP/RDMA type. */
 typedef void kconnection_t;
 struct kvm_network_ops;
@@ -78,6 +81,10 @@ struct kvm_gvm {
 	struct mutex dsm_lock;
 
 	struct mutex conn_init_lock;
+
+	/* Pending access-right changes and the lock of their combiner. */
+	struct llist_head apply_pending;
+	struct mutex apply_lock;
 
 	struct task_struct *dsm_thread;
 	kconnection_t **dsm_conn_socks;
