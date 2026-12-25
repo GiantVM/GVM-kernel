@@ -267,6 +267,13 @@ static void kvm_make_vcpu_request(struct kvm_vcpu *vcpu, unsigned int req,
 {
 	int cpu;
 
+	/*
+	 * A GVM remote placeholder never enters the guest on this host, so it
+	 * never consumes requests and holds no TLB state here.
+	 */
+	if (READ_ONCE(vcpu->gvm_remote))
+		return;
+
 	if (likely(!(req & KVM_REQUEST_NO_ACTION)))
 		__kvm_make_request(req, vcpu);
 

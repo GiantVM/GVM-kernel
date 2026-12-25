@@ -379,6 +379,8 @@ struct kvm_vcpu {
 #endif
 	bool preempted;
 	bool ready;
+	/* GVM: placeholder for a vCPU that runs on another host. */
+	bool gvm_remote;
 	struct kvm_vcpu_arch arch;
 	struct kvm_vcpu_stat stat;
 	char stats_id[KVM_STATS_NAME_SIZE];

@@ -238,6 +238,8 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 	struct kvm_gvm_irq_links cfg;
 	struct gvm_irq_router *r;
 	int fds[DSM_MAX_INSTANCES], i, ret;
+	struct kvm_vcpu *vcpu;
+	unsigned long idx;
 	u32 *ids;
 
 	if (rdma && kvm->arch.gvm->dsm_transport != KVM_DSM_TRANSPORT_RDMA)
@@ -316,6 +318,10 @@ int gvm_irq_attach(struct kvm *kvm, void __user *arg, bool rdma)
 	kfree(ids);
 	/* Publish the initialized queues and owner map before any producer runs. */
 	smp_store_release(&kvm->arch.gvm_irqs, r);
+	/* vCPUs owned by other nodes are only placeholders on this host. */
+	kvm_for_each_vcpu(idx, vcpu, kvm)
+		if (r->owner[vcpu->vcpu_id] != r->local)
+			WRITE_ONCE(vcpu->gvm_remote, true);
 	for (i = 0; i < cfg.nodes; i++) {
 		if (i != kvm->arch.dsm_id) {
 			wake_up_process(r->peer[i].rx);
