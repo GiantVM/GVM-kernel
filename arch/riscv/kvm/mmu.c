@@ -735,12 +735,25 @@ bool kvm_gvm_restrict(struct kvm *kvm, struct kvm_memory_slot *slot,
 		      gfn_t gfn, bool readonly)
 {
 	gpa_t addr = gfn << PAGE_SHIFT;
+	pte_t *ptep;
+	u32 level;
 
-	if (readonly)
-		gstage_wp_range(kvm, addr, addr + PAGE_SIZE);
-	else
-		gstage_unmap_range(kvm, addr, PAGE_SIZE, false);
-	return false;
+	if (!gstage_get_leaf_entry(kvm, addr, &ptep, &level))
+		return false;
+
+	/*
+	 * DSM uses base pages. Revoke a larger leaf in full if encountered.
+	 * Only change leaves here; the batch issues one VMID-wide HFENCE
+	 * under mmu_lock before any page can be handed to a peer.
+	 */
+	if (readonly && !level) {
+		if (!pte_write(*ptep))
+			return false;
+		set_pte(ptep, pte_wrprotect(*ptep));
+	} else {
+		set_pte(ptep, __pte(0));
+	}
+	return true;
 }
 EXPORT_SYMBOL_NS_GPL(kvm_gvm_restrict, KVM_GVM);
 

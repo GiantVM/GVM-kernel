@@ -2196,15 +2196,16 @@ bool kvm_gvm_restrict(struct kvm *kvm, struct kvm_memory_slot *slot,
 	u64 ipa = (u64)gfn << PAGE_SHIFT;
 	int ret;
 
-	/* A valid no-access leaf can turn an S1 walk into an AF/DB fault. */
+	/* Unmap owns its TLB, cache and page-table lifetime ordering. */
 	if (!readonly) {
 		ret = kvm_pgtable_stage2_unmap(kvm->arch.mmu.pgt, ipa, PAGE_SIZE);
-	} else {
-		ret = kvm_pgtable_stage2_wrprotect(kvm->arch.mmu.pgt, ipa, PAGE_SIZE);
-		if (!ret)
-			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, &kvm->arch.mmu, ipa, 0);
+		WARN_ON_ONCE(ret);
+		return false;
 	}
+
+	/* The DSM batch flushes this VMID before handing off any page. */
+	ret = kvm_pgtable_stage2_wrprotect(kvm->arch.mmu.pgt, ipa, PAGE_SIZE);
 	WARN_ON_ONCE(ret);
-	return false;
+	return !ret;
 }
 EXPORT_SYMBOL_NS_GPL(kvm_gvm_restrict, KVM_GVM);

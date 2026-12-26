@@ -269,7 +269,7 @@ static bool gvm_apply_one(struct kvm *kvm, struct gvm_apply *a)
 static struct llist_node *gvm_apply_pass(struct kvm *kvm,
 					 struct llist_node *batch)
 {
-	struct kvm_dsm_memory_slot *locked[GVM_APPLY_SLOTS];
+	struct mutex *locked[GVM_APPLY_SLOTS];
 	struct llist_node *node, *next, *rest = NULL, *done = NULL;
 	struct gvm_apply *a;
 	bool flush = false;
@@ -277,19 +277,19 @@ static struct llist_node *gvm_apply_pass(struct kvm *kvm,
 
 	for (node = batch; node; node = node->next) {
 		a = llist_entry(node, struct gvm_apply, node);
-		for (i = 0; i < n && locked[i] != a->slot; i++)
+		for (i = 0; i < n && locked[i] != a->slot->rmap_lock; i++)
 			;
 		if (i == n && n < GVM_APPLY_SLOTS)
-			locked[n++] = a->slot;
+			locked[n++] = a->slot->rmap_lock;
 	}
 	/* Only the combiner ever holds more than one rmap lock. */
 	for (i = 0; i < n; i++)
-		mutex_lock(locked[i]->rmap_lock);
+		mutex_lock_nested(locked[i], i);
 	KVM_MMU_LOCK(kvm);
 	for (node = batch; node; node = next) {
 		next = node->next;
 		a = llist_entry(node, struct gvm_apply, node);
-		for (i = 0; i < n && locked[i] != a->slot; i++)
+		for (i = 0; i < n && locked[i] != a->slot->rmap_lock; i++)
 			;
 		if (i == n) {
 			node->next = rest;
@@ -303,8 +303,8 @@ static struct llist_node *gvm_apply_pass(struct kvm *kvm,
 	if (flush)
 		kvm_flush_remote_tlbs(kvm);
 	KVM_MMU_UNLOCK(kvm);
-	for (i = 0; i < n; i++)
-		mutex_unlock(locked[i]->rmap_lock);
+	while (n)
+		mutex_unlock(locked[--n]);
 	/* A waiter may return once it sees done, so touch each entry last. */
 	for (node = done; node; node = next) {
 		next = node->next;
